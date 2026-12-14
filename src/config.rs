@@ -1,0 +1,48 @@
+use anyhow::{Context, Result};
+use std::{env, fs};
+
+#[derive(Clone)]
+pub struct AppConfig {
+    pub db_path: String,
+    pub portal_listen: String,
+    pub admin_listen: String,
+    pub master_key: [u8; 32],
+    pub admin_user: String,
+    pub admin_password: String,
+    pub unifi_url: Option<String>,
+    pub unifi_user: Option<String>,
+    pub unifi_pass: Option<String>,
+    pub unifi_is_os: bool,
+    pub unifi_insecure_tls: bool,
+    pub gdpr_retention_extra_sec: i64,
+}
+
+impl AppConfig {
+    pub fn from_env() -> Result<Self> {
+        let key_file = env::var("MASTER_KEY_FILE").unwrap_or_else(|_| "secrets/master.key".into());
+        let key_hex = fs::read_to_string(&key_file)
+            .with_context(|| format!("Impossible de lire la clé maître: {key_file}"))?;
+        let key_bytes = hex::decode(key_hex.trim()).context("Clé maître hex invalide")?;
+        let master_key: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("La clé maître doit faire exactement 32 octets (64 chars hex)"))?;
+
+        Ok(Self {
+            db_path: env::var("DB_PATH").unwrap_or_else(|_| "data/portal.db".into()),
+            portal_listen: env::var("PORTAL_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into()),
+            admin_listen: env::var("ADMIN_LISTEN").unwrap_or_else(|_| "0.0.0.0:8081".into()),
+            master_key,
+            admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
+            admin_password: env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "ChangeMeStrongPass!".into()),
+            unifi_url: env::var("UNIFI_URL").ok().filter(|s| !s.is_empty()),
+            unifi_user: env::var("UNIFI_USER").ok().filter(|s| !s.is_empty()),
+            unifi_pass: env::var("UNIFI_PASS").ok().filter(|s| !s.is_empty()),
+            unifi_is_os: env::var("UNIFI_IS_OS").map(|v| v == "true" || v == "1").unwrap_or(true),
+            unifi_insecure_tls: env::var("UNIFI_INSECURE_TLS").map(|v| v == "true" || v == "1").unwrap_or(false),
+            gdpr_retention_extra_sec: env::var("GDPR_RETENTION_EXTRA_SEC")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(3600),
+        })
+    }
+}

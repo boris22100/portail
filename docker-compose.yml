@@ -1,0 +1,42 @@
+services:
+  captive-portal:
+    build: .
+    container_name: captive-portal
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=16M,noexec,nosuid
+    ports:
+      - "192.168.1.23:8082:8080" # Portail captif public (derrière reverse proxy)
+      - "192.168.1.23:8081:8081" # Admin isolée
+    volumes:
+      - ./data:/data:rw
+    secrets:
+      - master_encryption_key
+    environment:
+      - DB_PATH=/data/portal.db
+      - PORTAL_LISTEN=0.0.0.0:8080
+      - ADMIN_LISTEN=0.0.0.0:8081
+      - MASTER_KEY_FILE=/run/secrets/master_encryption_key
+      - ADMIN_USER=admin
+      - ADMIN_PASSWORD=ChangeMeSuperSecret2026!
+      # Décommente pour connecter ton contrôleur UniFi :
+      # - UNIFI_URL=https://192.168.1.1
+      # - UNIFI_USER=captive-api
+      # - UNIFI_PASS=ton_mot_de_passe_api
+      # - UNIFI_IS_OS=true
+      # - UNIFI_INSECURE_TLS=true
+    healthcheck:
+      test: ["CMD", "/captive-portal", "healthcheck"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+
+secrets:
+  master_encryption_key:
+    file: ./secrets/master.key

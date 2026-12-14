@@ -1,0 +1,80 @@
+mod admin;
+mod config;
+mod crypto;
+mod db;
+mod drivers;
+mod portal;
+
+use anyhow::Result;
+use config::AppConfig;
+use drivers::{unifi::UnifiDriver, CaptiveDriver};
+use sqlx::SqlitePool;
+use std::{env, net::TcpStream, process, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
+use tracing::info;
+
+pub struct AppState {
+    pub pool: SqlitePool,
+    pub config: AppConfig,
+    pub driver: Option<Arc<dyn CaptiveDriver>>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // Mode healthcheck natif pour image FROM scratch
+    if env::args().nth(1).as_deref() == Some("healthcheck") {
+        let addr = env::var("PORTAL_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
+        let check_addr = addr.replace("0.0.0.0", "127.0.0.1");
+        if TcpStream::connect_timeout(&check_addr.parse()?, Duration::from_secs(2)).is_ok() {
+            process::exit(0);
+        }
+        process::exit(1);
+    }
+
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let cfg = AppConfig::from_env()?;
+    let pool = db::init_db(&cfg.db_path).await?;
+    db::spawn_gdpr_purge_task(pool.clone(), cfg.gdpr_retention_extra_sec);
+
+    let driver: Option<Arc<dyn CaptiveDriver>> = match (&cfg.unifi_url, &cfg.unifi_user, &cfg.unifi_pass) {
+        (Some(url), Some(user), Some(pass)) => {
+            info!(unifi_url = %url, "Driver UniFi activé");
+            Some(Arc::new(UnifiDriver::new(
+                url.clone(),
+                user.clone(),
+                pass.clone(),
+                cfg.unifi_is_os,
+                cfg.unifi_insecure_tls,
+            )))
+        }
+        _ => {
+            info!("UNIFI_URL non défini : démarrage en mode DRY-RUN");
+            None
+        }
+    };
+
+    let state = Arc::new(AppState {
+        pool,
+        config: cfg.clone(),
+        driver,
+    });
+
+    let portal_app = portal::router(state.clone());
+    let admin_app = admin::router(state);
+
+    let portal_listener = TcpListener::bind(&cfg.portal_listen).await?;
+    let admin_listener = TcpListener::bind(&cfg.admin_listen).await?;
+
+    info!(portal = %cfg.portal_listen, admin = %cfg.admin_listen, "Serveurs démarrés");
+
+    tokio::try_join!(
+        axum::serve(portal_listener, portal_app),
+        axum::serve(admin_listener, admin_app),
+    )?;
+
+    Ok(())
+}

@@ -1,0 +1,278 @@
+use crate::{
+    crypto::{escape_html, hash_voucher, verify_password},
+    db::{get_setting, now_ts},
+    drivers::{AuthGrant, GuestRequest},
+    AppState,
+};
+use axum::{
+    extract::{Form, Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Redirect},
+    routing::{get, post},
+    Router,
+};
+use serde::Deserialize;
+use std::sync::Arc;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct PortalQuery {
+    pub id: Option<String>,
+    pub ap: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct AuthForm {
+    pub client_mac: String,
+    pub ap_mac: Option<String>,
+    pub redirect_url: Option<String>,
+    pub code: String,
+    pub consent: Option<String>,
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(|| async { (StatusCode::OK, "ok") }))
+        .route("/guest/s/{site}/", get(show_portal))
+        .route("/guest/s/{site}", get(show_portal))
+        .route("/guest/s/{site}/authorize", post(authorize_guest))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        ))
+        .with_state(state)
+}
+
+pub fn is_valid_mac(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.split(':').collect();
+    parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn theme_css(theme: &str, primary_color: &str) -> String {
+    match theme {
+        "dark" => format!(
+            ":root{{--bg:#0f172a;--card:#1e293b;--text:#f8fafc;--muted:#cbd5e1;--border:#334155;--input-bg:#0f172a;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}}"
+        ),
+        "bowiz" => ":root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input-bg:#090d16;--btn:#059669;--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}".to_string(),
+        _ => format!(
+            ":root{{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#d1d5db;--input-bg:#ffffff;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#fee2e2;--err-text:#991b1b;}}"
+        ),
+    }
+}
+
+async fn render_page(
+    state: &AppState,
+    site: &str,
+    mac: &str,
+    ap: &str,
+    url: &str,
+    error_msg: Option<&str>,
+) -> Html<String> {
+    let title = escape_html(&get_setting(&state.pool, "portal_title").await.unwrap_or_else(|| "Accès Wi-Fi Invité".into()));
+    let subtitle = escape_html(&get_setting(&state.pool, "portal_subtitle").await.unwrap_or_default());
+    let color = escape_html(&get_setting(&state.pool, "primary_color").await.unwrap_or_else(|| "#1d4ed8".into()));
+    let theme = get_setting(&state.pool, "portal_theme").await.unwrap_or_else(|| "bowiz".into());
+    let rgpd = escape_html(&get_setting(&state.pool, "rgpd_notice").await.unwrap_or_default());
+    let vars = theme_css(&theme, &color);
+
+    let err_html = error_msg
+        .map(|e| format!("<div class=\"err\" role=\"alert\" aria-live=\"polite\">{}</div>", escape_html(e)))
+        .unwrap_or_default();
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+  {vars}
+  *{{box-sizing:border-box}}
+  body{{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1rem}}
+  .card{{background:var(--card);border:1px solid var(--border);padding:2rem;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.15);max-width:420px;width:100%}}
+  h1{{margin:0 0 .5rem;font-size:1.5rem}}
+  p.sub{{color:var(--muted);margin:0 0 1.5rem;font-size:.95rem;line-height:1.4}}
+  label.field-label{{display:block;font-size:.9rem;font-weight:600;margin-bottom:.4rem}}
+  input[type=text]{{width:100%;padding:.75rem;background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:8px;font-size:1rem;margin-bottom:1.25rem}}
+  input:focus-visible,button:focus-visible{{outline:3px solid var(--btn);outline-offset:2px}}
+  label.rgpd{{display:flex;gap:.6rem;align-items:flex-start;font-size:.85rem;color:var(--muted);margin-bottom:1.25rem;cursor:pointer;line-height:1.4}}
+  input[type=checkbox]{{margin-top:.2rem;width:1.1rem;height:1.1rem;flex-shrink:0}}
+  button{{width:100%;padding:.85rem;border:0;border-radius:8px;background:var(--btn);color:var(--btn-text);font-size:1rem;font-weight:600;cursor:pointer}}
+  .err{{background:var(--err-bg);color:var(--err-text);padding:.75rem;border-radius:8px;margin-bottom:1rem;font-size:.9rem}}
+  footer{{margin-top:1.5rem;font-size:.8rem;color:var(--muted)}}
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>{title}</h1>
+    <p class="sub">{subtitle}</p>
+    {err_html}
+    <form method="post" action="/guest/s/{site}/authorize">
+      <input type="hidden" name="client_mac" value="{mac}">
+      <input type="hidden" name="ap_mac" value="{ap}">
+      <input type="hidden" name="redirect_url" value="{url}">
+      <label class="field-label" for="code">Mot de passe ou Code Bon (Voucher)</label>
+      <input id="code" type="text" name="code" required autocomplete="off">
+      <label class="rgpd" for="consent">
+        <input id="consent" type="checkbox" name="consent" value="on" required>
+        <span>{rgpd}</span>
+      </label>
+      <button type="submit">Se connecter</button>
+    </form>
+  </main>
+  <footer>Propulsé par BoWiz Portail</footer>
+</body>
+</html>"#,
+        site = escape_html(site),
+        mac = escape_html(mac),
+        ap = escape_html(ap),
+        url = escape_html(url),
+    );
+    Html(html)
+}
+
+async fn show_portal(
+    State(state): State<Arc<AppState>>,
+    Path(site): Path<String>,
+    Query(q): Query<PortalQuery>,
+) -> impl IntoResponse {
+    let mac = q.id.unwrap_or_else(|| "00:00:00:00:00:00".into());
+    let ap = q.ap.unwrap_or_default();
+    let url = q.url.unwrap_or_default();
+    render_page(&state, &site, &mac, &ap, &url, None).await
+}
+
+async fn authorize_guest(
+    State(state): State<Arc<AppState>>,
+    Path(site): Path<String>,
+    Form(form): Form<AuthForm>,
+) -> impl IntoResponse {
+    let ap = form.ap_mac.clone().unwrap_or_default();
+    let redir = form.redirect_url.clone().unwrap_or_default();
+
+    if form.consent.as_deref() != Some("on") {
+        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Vous devez accepter les conditions RGPD.")).await.into_response();
+    }
+    if !is_valid_mac(&form.client_mac) {
+        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Adresse MAC client invalide.")).await.into_response();
+    }
+
+    let mut grant: Option<AuthGrant> = None;
+    let mut auth_method = "";
+
+    let v_hash = hash_voucher(&form.code, &state.config.master_key);
+    let row: Option<(i64, i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT duration_minutes, max_devices, used_count, quota_mb, up_kbps, down_kbps, expires_at
+         FROM vouchers WHERE code_hash = ?",
+    )
+    .bind(&v_hash)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+
+    if let Some((dur, max_dev, used, quota, up, down, exp)) = row {
+        let not_expired = exp.map(|e| e > now_ts()).unwrap_or(true);
+        if used < max_dev && not_expired {
+            let _ = sqlx::query("UPDATE vouchers SET used_count = used_count + 1 WHERE code_hash = ?")
+                .bind(&v_hash)
+                .execute(&state.pool)
+                .await;
+            grant = Some(AuthGrant {
+                duration_minutes: dur as u32,
+                up_kbps: up.map(|v| v as u32),
+                down_kbps: down.map(|v| v as u32),
+                quota_mb: quota.map(|v| v as u32),
+            });
+            auth_method = "voucher";
+        }
+    }
+
+    if grant.is_none() {
+        if let Some(pass_hash) = get_setting(&state.pool, "guest_password_hash").await {
+            if verify_password(&form.code, &pass_hash) {
+                let dur: u32 = get_setting(&state.pool, "default_duration_min")
+                    .await
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(120);
+                grant = Some(AuthGrant {
+                    duration_minutes: dur,
+                    up_kbps: None,
+                    down_kbps: None,
+                    quota_mb: None,
+                });
+                auth_method = "password";
+            }
+        }
+    }
+
+    let Some(grant) = grant else {
+        warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
+        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Code ou mot de passe invalide.")).await.into_response();
+    };
+
+    if let Some(driver) = &state.driver {
+        let req = GuestRequest {
+            client_mac: form.client_mac.clone(),
+            ap_mac: form.ap_mac.filter(|s| !s.is_empty()),
+            site: site.clone(),
+        };
+        if let Err(e) = driver.authorize(&req, &grant).await {
+            warn!(error = %e, mac = %form.client_mac, "Erreur autorisation contrôleur Wi-Fi");
+            return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Erreur temporaire du contrôleur Wi-Fi.")).await.into_response();
+        }
+    } else {
+        warn!(mac = %form.client_mac, "Mode DRY-RUN (UNIFI_URL non configuré) : session validée localement");
+    }
+
+    let now = now_ts();
+    let expires = now + (grant.duration_minutes as i64 * 60);
+    let _ = sqlx::query(
+        "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version)
+         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1')",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&form.client_mac)
+    .bind(&ap)
+    .bind(auth_method)
+    .bind(now)
+    .bind(expires)
+    .execute(&state.pool)
+    .await;
+
+    info!(mac = %form.client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
+
+    if redir.starts_with("http://") || redir.starts_with("https://") {
+        Redirect::to(&redir).into_response()
+    } else {
+        Html("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Connecté</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>Connecté !</h1><p>Vous avez maintenant accès à Internet.</p></main></body></html>").into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mac_validation() {
+        assert!(is_valid_mac("aa:bb:cc:dd:ee:ff"));
+        assert!(is_valid_mac("00:1A:2B:3C:4D:5E"));
+        assert!(!is_valid_mac("aa:bb:cc:dd:ee"));
+        assert!(!is_valid_mac("zz:bb:cc:dd:ee:ff"));
+    }
+}
