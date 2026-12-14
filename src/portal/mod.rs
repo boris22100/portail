@@ -68,7 +68,7 @@ fn theme_css(theme: &str, primary_color: &str) -> String {
         "dark" => format!(
             ":root{{--bg:#0f172a;--card:#1e293b;--text:#f8fafc;--muted:#cbd5e1;--border:#334155;--input-bg:#0f172a;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}}"
         ),
-        "bowiz" => ":root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input-bg:#090d16;--btn:#059669;--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}".to_string(),
+        "bowiz" => ":root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input-bg:#090d16;--btn:#047857;--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}".to_string(),
         _ => format!(
             ":root{{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#d1d5db;--input-bg:#ffffff;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#fee2e2;--err-text:#991b1b;}}"
         ),

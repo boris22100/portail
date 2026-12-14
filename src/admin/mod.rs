@@ -97,7 +97,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Admin - BoWiz Portail</title>
 <style>
-  :root{{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input:#090d16;--accent:#059669}}
+  :root{{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input:#090d16;--accent:#047857}}
   @media (prefers-color-scheme: light){{:root{{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#e5e7eb;--input:#ffffff;--accent:#1d4ed8}}}}
   *{{box-sizing:border-box}}
   body{{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:760px;margin:2rem auto;padding:0 1rem}}
