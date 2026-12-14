@@ -14,6 +14,6 @@ docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:lates
 echo "=== [4/4] Audit Accessibilité (a11y - WCAG2AA) ==="
 docker compose up -d
 sleep 2
-docker run --rm --network host ghcr.io/pa11y/pa11y:latest --standard WCAG2AA "http://127.0.0.1:8080/guest/s/default/"
+docker run --rm --network host ghcr.io/puppeteer/puppeteer:latest npx --yes pa11y --standard WCAG2AA "http://127.0.0.1:8080/guest/s/default/"
 
 echo "[✓] CI locale 100% verte !"
