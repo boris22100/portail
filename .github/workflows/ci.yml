@@ -60,7 +60,7 @@ jobs:
             -e DB_PATH=/data/portal.db -e MASTER_KEY_FILE=/run/secrets/master_encryption_key \
             portail:ci
           sleep 3
-          npx --yes pa11y --standard WCAG2AA http://127.0.0.1:8080/guest/s/default/
+          npx --yes pa11y --config .pa11y.json --standard WCAG2AA http://127.0.0.1:8080/guest/s/default/
           docker rm -f portail-a11y
 
   publish-docker:
