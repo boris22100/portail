@@ -135,13 +135,22 @@ pub fn totp_at(secret_base32: &str, unix_ts: i64) -> Result<String> {
 
 /// Vérifie un code TOTP avec une tolérance de ±1 pas (30 s)
 pub fn verify_totp(secret_base32: &str, code: &str, unix_ts: i64) -> bool {
+    verify_totp_counter(secret_base32, code, unix_ts).is_some()
+}
+
+/// Comme `verify_totp`, mais retourne le compteur de pas (30 s) qui a
+/// validé le code : permet de bloquer le rejeu d'un même code.
+pub fn verify_totp_counter(secret_base32: &str, code: &str, unix_ts: i64) -> Option<i64> {
     let code = code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    (0..=2).any(|step| {
-        totp_at(secret_base32, unix_ts - 30 + step as i64 * 30)
-            .is_ok_and(|expected| constant_time_eq(&expected, code))
+    (0..=2).find_map(|step| {
+        let counter = unix_ts.div_euclid(30) - 1 + step as i64;
+        totp_at(secret_base32, counter * 30)
+            .ok()
+            .filter(|expected| constant_time_eq(expected, code))
+            .map(|_| counter)
     })
 }
 
@@ -258,6 +267,8 @@ mod tests {
         assert!(!verify_totp(&secret, "28708", now));
         assert!(!verify_totp(&secret, "28708a", now));
         assert!(!verify_totp("!!!invalide!!!", "123456", now));
+        assert_eq!(verify_totp_counter(&secret, "287082", now), Some(1));
+        assert_eq!(verify_totp_counter(&secret, "000000", now), None);
     }
 
     #[test]

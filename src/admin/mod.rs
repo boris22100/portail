@@ -297,6 +297,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
         ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        ))
         .with_state(state)
 }
 
@@ -308,11 +312,13 @@ fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
     })
 }
 
-fn is_https(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        == Some("https")
+fn cookie_secure(state: &AppState, headers: &HeaderMap) -> bool {
+    state.config.force_secure_cookies
+        || (state.config.trust_proxy_headers
+            && headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                == Some("https"))
 }
 
 fn session_cookie(token: &str, secure: bool) -> HeaderValue {
@@ -452,7 +458,7 @@ fn nav_html(role: &str) -> String {
     let users_link = if role == "admin" {
         "<a href=\"/users\">Utilisateurs</a>"
     } else {
-        ""
+        "<a href=\"/users\">Mon compte</a>"
     };
     format!(
         "<nav><a href=\"/\">Tableau de bord</a><a href=\"/vouchers\">Vouchers</a><a href=\"/sessions\">Sessions</a><a href=\"/privacy\">RGPD</a><a href=\"/audit\">Audit</a>{users_link}</nav>"
@@ -470,7 +476,7 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         return Redirect::to("/").into_response();
     }
     let token = generate_session_token();
-    let secure = is_https(&headers);
+    let secure = cookie_secure(&state, &headers);
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="fr">
@@ -509,7 +515,7 @@ async fn login_submit(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
-    let ip = client_ip(&headers, addr);
+    let ip = client_ip(&headers, addr, state.config.trust_proxy_headers);
     let hits = crate::db::rate_limit_hit(
         &state.pool,
         "admin-login",
@@ -597,7 +603,7 @@ async fn login_submit(
             );
         };
         let code = form.totp_code.as_deref().unwrap_or("");
-        if !verify_totp(&secret, code, now_ts()) {
+        let Some(totp_counter) = crate::crypto::verify_totp_counter(&secret, code, now_ts()) else {
             log_event(
                 &state.pool,
                 state.syslog.as_ref(),
@@ -612,7 +618,37 @@ async fn login_submit(
                 "Connexion refusée",
                 "Code 2FA invalide ou manquant.",
             );
+        };
+        let last_used: Option<(Option<i64>,)> = sqlx::query_as(crate::db::q(
+            "SELECT totp_last_used FROM admin_users WHERE username = ?",
+        ))
+        .bind(&form.username)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+        if last_used.and_then(|r| r.0) == Some(totp_counter) {
+            log_event(
+                &state.pool,
+                state.syslog.as_ref(),
+                &form.username,
+                "login_failed",
+                &format!("ip={ip} totp_rejeu"),
+            )
+            .await;
+            state.metrics.admin_login_failed();
+            return html_error(
+                StatusCode::UNAUTHORIZED,
+                "Connexion refusée",
+                "Code 2FA déjà utilisé : attendez le prochain code.",
+            );
         }
+        let _ = sqlx::query(crate::db::q(
+            "UPDATE admin_users SET totp_last_used = ? WHERE username = ?",
+        ))
+        .bind(totp_counter)
+        .bind(&form.username)
+        .execute(&state.pool)
+        .await;
     }
     let _ = sqlx::query(crate::db::q(
         "UPDATE admin_users SET last_login = ? WHERE username = ?",
@@ -633,7 +669,7 @@ async fn login_submit(
                 );
             }
         };
-    let secure = is_https(&headers);
+    let secure = cookie_secure(&state, &headers);
     state.metrics.admin_login_ok();
     log_event(
         &state.pool,
@@ -673,7 +709,7 @@ async fn logout(
     log_event(
         &state.pool,
         state.syslog.as_ref(),
-        &state.config.admin_user,
+        &session.username,
         "logout",
         "",
     )
@@ -685,7 +721,7 @@ async fn logout(
 }
 
 async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let session = match require_admin(&state, &headers).await {
+    let session = match require_auth(&state, &headers).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -862,8 +898,18 @@ async fn fetch_sessions(
 }
 
 fn csv_escape(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') {
-        format!("\"{}\"", value.replace('"', "\"\""))
+    let quoted = value.contains(',') || value.contains('"') || value.contains('\n');
+    let formula = matches!(
+        value.chars().next(),
+        Some('=' | '+' | '-' | '@' | '\t' | '\r')
+    );
+    if quoted || formula {
+        let neutralized = if formula && !quoted {
+            format!("'{value}")
+        } else {
+            value.to_string()
+        };
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
     } else {
         value.to_string()
     }
@@ -1102,7 +1148,7 @@ async fn delete_voucher(
             log_event(
                 &state.pool,
                 state.syslog.as_ref(),
-                &state.config.admin_user,
+                &session.username,
                 "voucher_deleted",
                 &format!("prefix={prefix}"),
             )
@@ -1247,7 +1293,7 @@ async fn revoke_session(
     log_event(
         &state.pool,
         state.syslog.as_ref(),
-        &state.config.admin_user,
+        &session.username,
         "session_revoked",
         &format!("mac={mac} site={site}"),
     )
@@ -1355,7 +1401,7 @@ async fn delete_guest_data(
             log_event(
                 &state.pool,
                 state.syslog.as_ref(),
-                &state.config.admin_user,
+                &session.username,
                 "gdpr_delete",
                 &format!("mac={} sessions={}", form.mac, r.rows_affected()),
             )
@@ -1390,6 +1436,17 @@ async fn save_settings(
         "light" | "dark" | "bowiz" => form.portal_theme.as_str(),
         _ => "bowiz",
     };
+
+    if form.portal_title.len() > 200
+        || form.portal_subtitle.len() > 300
+        || form.rgpd_notice.len() > 2000
+    {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Titre (200), sous-titre (300) et mention RGPD (2000) : longueurs maximales dépassées.",
+        );
+    }
 
     if theme != "bowiz" {
         match contrast_ratio_vs_white(&form.primary_color) {
@@ -1433,6 +1490,13 @@ async fn save_settings(
     }
 
     if let Some(pwd) = form.guest_password.filter(|s| !s.is_empty()) {
+        if pwd.len() < 12 {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Requête invalide",
+                "Le mot de passe invité doit contenir au moins 12 caractères.",
+            );
+        }
         if let Ok(hashed) = hash_password(&pwd) {
             if let Err(e) = set_setting(&state.pool, "guest_password_hash", &hashed).await {
                 error!(error = %e, "Échec de l'enregistrement du mot de passe invité");
@@ -1442,7 +1506,7 @@ async fn save_settings(
     log_event(
         &state.pool,
         state.syslog.as_ref(),
-        &state.config.admin_user,
+        &session.username,
         "settings_updated",
         "",
     )
@@ -1464,6 +1528,20 @@ async fn create_voucher(
             StatusCode::FORBIDDEN,
             "Requête refusée",
             "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    if form.duration_minutes == 0 || form.duration_minutes > 43_200 {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "La durée doit être comprise entre 1 et 43 200 minutes (30 jours).",
+        );
+    }
+    if form.max_devices == 0 || form.max_devices > 1000 {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Le nombre d'appareils doit être compris entre 1 et 1000.",
         );
     }
     let expires_at = match form.expires_at.as_deref().filter(|s| !s.is_empty()) {
@@ -1502,7 +1580,7 @@ async fn create_voucher(
     log_event(
         &state.pool,
         state.syslog.as_ref(),
-        &state.config.admin_user,
+        &session.username,
         "voucher_created",
         &format!(
             "prefix={prefix} duration={}min devices={} expires_at={:?}",
@@ -1657,13 +1735,18 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    let is_admin = session.role == "admin";
     type AdminUserRow = (String, String, Option<String>, i64, Option<i64>);
-    let rows: Vec<AdminUserRow> = sqlx::query_as(
-        crate::db::q("SELECT username, role, totp_secret, created_at, last_login FROM admin_users ORDER BY username"),
-    )
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
+    let rows: Vec<AdminUserRow> = if is_admin {
+        sqlx::query_as(
+            crate::db::q("SELECT username, role, totp_secret, created_at, last_login FROM admin_users ORDER BY username"),
+        )
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let mut rows_html = String::new();
     for (username, role, totp, created, last_login) in &rows {
@@ -1693,19 +1776,11 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         rows_html = "<tr><td colspan=\"6\">Aucun utilisateur.</td></tr>".into();
     }
 
-    let html = format!(
-        r#"<!DOCTYPE html>
-<html lang="fr">
-<head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Utilisateurs - BoWiz Portail</title>
-<style>{BASE_STYLE}</style>
-</head>
-<body>
-  <main>
-    {nav}
-    <h1>Utilisateurs administrateurs</h1>
-    <section>
+    let (users_title, admin_sections) = if is_admin {
+        (
+            "Utilisateurs administrateurs",
+            format!(
+                r#"<section>
       <table>
         <caption>Comptes d'accès à l'administration</caption>
         <thead><tr><th scope="col">Identifiant</th><th scope="col">Rôle</th><th scope="col">2FA</th><th scope="col">Créé à</th><th scope="col">Dernier login</th><th scope="col">Action</th></tr></thead>
@@ -1728,8 +1803,28 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         </select>
         <button type="submit">Créer le compte</button>
       </form>
-    </section>
+    </section>"#,
+                rows_html = rows_html,
+                session_csrf = session.csrf,
+            ),
+        )
+    } else {
+        ("Mon compte", String::new())
+    };
 
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Utilisateurs - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>{users_title}</h1>
+    {admin_sections}
     <section>
       <h2>Changer mon mot de passe</h2>
       <form method="post" action="/users/password">
@@ -1763,6 +1858,7 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         session_csrf = session.csrf,
         totp_options = rows
             .iter()
+            .filter(|(u, _, _, _, _)| is_admin || u == &session.username)
             .map(|(u, _, _, _, _)| format!(
                 r#"<option value="{u}">{u}</option>"#,
                 u = escape_html(u)
@@ -1998,10 +2094,17 @@ async fn toggle_totp(
     headers: HeaderMap,
     Form(form): Form<TotpForm>,
 ) -> Response {
-    let session = match require_admin(&state, &headers).await {
+    let session = match require_auth(&state, &headers).await {
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    if form.username != session.username && session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Chaque compte ne gère que sa propre 2FA.",
+        );
+    }
     if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
@@ -2026,7 +2129,7 @@ async fn toggle_totp(
     match form.action.as_str() {
         "disable" => {
             let _ = sqlx::query(crate::db::q(
-                "UPDATE admin_users SET totp_secret = NULL WHERE username = ?",
+                "UPDATE admin_users SET totp_secret = NULL, totp_last_used = NULL WHERE username = ?",
             ))
             .bind(&form.username)
             .execute(&state.pool)
@@ -2126,7 +2229,8 @@ async fn totp_setup_page(
         .join(" ");
     let issuer = "BoWiz%20Portail";
     let otpauth = format!(
-        "otpauth://totp/{issuer}:{username}?secret={secret}&issuer={issuer}&digits=6&period=30"
+        "otpauth://totp/{issuer}:{}?secret={secret}&issuer={issuer}&digits=6&period=30",
+        urlencode_component(username)
     );
     let err_html = error_msg
         .map(|e| format!("<div class=\"err\" role=\"alert\">{}</div>", escape_html(e)))
@@ -2148,7 +2252,7 @@ async fn totp_setup_page(
       <p>Saisissez ce secret dans votre application d'authentification :</p>
       <p style="font-family:monospace;font-size:1.3rem;letter-spacing:.2em;word-break:break-all">{grouped}</p>
       <p>URI otpauth (si saisie manuelle) :</p>
-      <p style="font-family:monospace;font-size:.8rem;word-break:break-all">{otpauth}</p>
+      <p style="font-family:monospace;font-size:.8rem;word-break:break-all">{otpauth_html}</p>
       <form method="post" action="/users/totp">
         <input type="hidden" name="_csrf" value="{csrf}">
         <input type="hidden" name="action" value="confirm_enable">
@@ -2164,9 +2268,25 @@ async fn totp_setup_page(
 </html>"#,
         nav = nav_html(&session.role),
         username = escape_html(username),
+        otpauth_html = escape_html(&otpauth),
         csrf = session.csrf,
     );
     Html(html).into_response()
+}
+
+/// Encodage percent d'un composant d'URI (RFC 3986, sans encodage des
+/// caractères non réservés).
+fn urlencode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Sondage de santé pour l'orchestrateur / load balancer (sans authentification).
@@ -2324,5 +2444,10 @@ mod tests {
         assert_eq!(csv_escape("plain"), "plain");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(csv_escape("=cmd|' /c calc'!A0"), "\"'=cmd|' /c calc'!A0\"");
+        assert_eq!(csv_escape("+1+1"), "\"'+1+1\"");
+        assert_eq!(csv_escape("-1"), "\"'-1\"");
+        assert_eq!(csv_escape("@x"), "\"'@x\"");
+        assert_eq!(csv_escape("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd:ee:ff");
     }
 }

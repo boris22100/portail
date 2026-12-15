@@ -309,7 +309,7 @@ async fn authorize_guest(
     headers: HeaderMap,
     Form(form): Form<AuthForm>,
 ) -> Response {
-    let ip = client_ip(&headers, addr);
+    let ip = client_ip(&headers, addr, state.config.trust_proxy_headers);
     let lang = PageLang::resolve(&headers, None);
     let strings = lang.strings;
     if !crate::db::check_rate_limit(
@@ -470,6 +470,15 @@ async fn authorize_guest(
                 serde_json::json!({"mac": form.client_mac, "site": site, "erreur": msg}),
             )
             .await;
+            if auth_method == "voucher" {
+                let _ = sqlx::query(crate::db::q(
+                    "UPDATE vouchers SET used_count = used_count - 1
+                     WHERE code_hash = ? AND used_count > 0",
+                ))
+                .bind(&v_hash)
+                .execute(&state.pool)
+                .await;
+            }
             let expires_at = now_ts() + (grant.duration_minutes as i64 * 60);
             crate::notify::enqueue_pending_authorization(&state.pool, &req, &grant, expires_at)
                 .await;

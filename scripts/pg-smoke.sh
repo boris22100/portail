@@ -49,8 +49,22 @@ curl -sf -b "$WORK/cookies" -o "$WORK/voucher.html" \
   -d "_csrf=$VCSRF&duration_minutes=120&max_devices=3&expires_at=" \
   http://127.0.0.1:18081/vouchers \
   || { echo "ÉCHEC : création de voucher refusée"; exit 1; }
-grep -qE '[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' "$WORK/voucher.html" \
-  || { echo "ÉCHEC : code de voucher absent de la page de confirmation"; exit 1; }
+CODE=$(grep -oE '[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' "$WORK/voucher.html" | head -1)
+[ -n "$CODE" ] || { echo "ÉCHEC : code de voucher absent de la page de confirmation"; exit 1; }
 echo "OK : création de voucher sur PostgreSQL"
+
+# Page portail : les réglages doivent venir de la base (get_setting sur PostgreSQL)
+curl -sf "http://127.0.0.1:18080/guest/s/default/?id=de:ad:be:ef:00:01" | grep -q "Accès Wi-Fi Invité" \
+  || { echo "ÉCHEC : réglages du portail non lus depuis PostgreSQL"; exit 1; }
+echo "OK : réglages du portail lus depuis PostgreSQL"
+
+# Réclamation du voucher via le portail (chemin d'authentification complet)
+curl -sf -o /dev/null \
+  --data-urlencode "client_mac=de:ad:be:ef:00:01" \
+  --data-urlencode "code=$CODE" \
+  --data-urlencode "consent=on" \
+  "http://127.0.0.1:18080/guest/s/default/authorize" \
+  || { echo "ÉCHEC : réclamation du voucher via le portail refusée"; exit 1; }
+echo "OK : voucher réclamé via le portail (DRY-RUN)"
 
 echo "Smoke PostgreSQL : tout est vert."

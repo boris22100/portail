@@ -68,13 +68,26 @@ impl UnifiDriver {
         Ok((client, csrf))
     }
 
-    fn stamgr_url(&self, site: &str) -> String {
-        if self.is_unifi_os {
+    fn stamgr_url(&self, site: &str) -> Result<String> {
+        if !valid_site(site) {
+            return Err(anyhow!("Nom de site UniFi invalide : {:?}", site));
+        }
+        Ok(if self.is_unifi_os {
             format!("{}/proxy/network/api/s/{}/cmd/stamgr", self.base_url, site)
         } else {
             format!("{}/api/s/{}/cmd/stamgr", self.base_url, site)
-        }
+        })
     }
+}
+
+/// Les noms de sites UniFi se limitent à [a-z0-9-] : toute autre valeur
+/// provient d'une requête forgée et pourrait manipuler le chemin de l'API.
+pub fn valid_site(site: &str) -> bool {
+    !site.is_empty()
+        && site.len() <= 64
+        && site
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 #[async_trait]
@@ -100,7 +113,7 @@ impl CaptiveDriver for UnifiDriver {
             payload["bytes"] = json!(mb);
         }
 
-        let mut builder = client.post(self.stamgr_url(&req.site)).json(&payload);
+        let mut builder = client.post(self.stamgr_url(&req.site)?).json(&payload);
         if let Some(token) = csrf {
             builder = builder.header("x-csrf-token", token);
         }
@@ -117,7 +130,7 @@ impl CaptiveDriver for UnifiDriver {
 
     async fn revoke(&self, client_mac: &str, site: &str) -> Result<()> {
         let (client, csrf) = self.login().await?;
-        let mut builder = client.post(self.stamgr_url(site)).json(&json!({
+        let mut builder = client.post(self.stamgr_url(site)?).json(&json!({
             "cmd": "unauthorize-guest",
             "mac": client_mac.to_lowercase()
         }));
@@ -132,5 +145,21 @@ impl CaptiveDriver for UnifiDriver {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_site() {
+        assert!(valid_site("default"));
+        assert!(valid_site("site-1"));
+        assert!(!valid_site(""));
+        assert!(!valid_site("../rest/user"));
+        assert!(!valid_site("Default"));
+        assert!(!valid_site("a b"));
+        assert!(!valid_site(&"x".repeat(65)));
     }
 }
