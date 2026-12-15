@@ -29,9 +29,18 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 
 /// Hash déterministe avec pepper (clé maître) pour lookup rapide des vouchers
 pub fn hash_voucher(code: &str, master_key: &[u8; 32]) -> String {
+    hash_with_pepper(code.trim().to_uppercase().as_bytes(), master_key)
+}
+
+/// Hash déterministe avec pepper pour les jetons de session (sans normalisation)
+pub fn hash_token(token: &str, master_key: &[u8; 32]) -> String {
+    hash_with_pepper(token.as_bytes(), master_key)
+}
+
+fn hash_with_pepper(value: &[u8], master_key: &[u8; 32]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(master_key);
-    hasher.update(code.trim().to_uppercase().as_bytes());
+    hasher.update(value);
     hex::encode(hasher.finalize())
 }
 

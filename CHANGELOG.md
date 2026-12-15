@@ -15,6 +15,8 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 - **Lockfile nettoyé** : suppression de l'entrée orpheline `rsa 0.9.10` visée par **RUSTSEC-2023-0071** (Marvin Attack) — aucune dépendance réelle.
 
 ### Ajouté
+- **Persistance des sessions admin et du rate limiting en base** (migration `0003_admin_sessions_rate_limit`) : les sessions d'administration (jeton hashé avec pepper de la clé maître, CSRF, TTL 8 h glissant) et les compteurs de limitation (fenêtre fixe 60 s, incrément atomique `INSERT … ON CONFLICT … RETURNING`) survivent aux redémarrages. Purge automatique des sessions et fenêtres expirées par la tâche de fond existante.
+- **Pagination des listes admin** : `/vouchers`, `/sessions` et `/audit` affichent 50 entrées par page (paramètre `?page=N`) avec comptage total et liens précédent/suivant, en lieu et place des anciens plafonds durs à 100 entrées.
 - **Métriques Prometheus** (`GET :8081/metrics` : authentifications ok/échec/rate-limit, connexions admin, sessions actives) et endpoint `GET :8081/version`.
 - **Tests d'intégration HTTP** : flux complet login → CSRF → création de voucher → autorisation portail, refus sans session, CSRF invalide, consentement et MAC invalides (6 tests).
 - **Accessibilité admin audité en CI** : pa11y WCAG 2.1 AA sur `/login`, `/`, `/vouchers`, `/sessions`, `/privacy`, `/audit` avec session authentifiée.

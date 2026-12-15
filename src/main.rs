@@ -1,8 +1,6 @@
 use anyhow::Result;
 use captive_portal::drivers::{unifi::UnifiDriver, CaptiveDriver};
-use captive_portal::{
-    admin, config::AppConfig, db, metrics::Metrics, ratelimit::RateLimiter, AppState,
-};
+use captive_portal::{admin, config::AppConfig, db, metrics::Metrics, AppState};
 use sqlx::SqlitePool;
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -116,9 +114,6 @@ async fn main() -> Result<()> {
         pool,
         config: cfg.clone(),
         driver,
-        admin_sessions: admin::SessionStore::default(),
-        admin_limiter: RateLimiter::new(10, Duration::from_secs(60)),
-        portal_limiter: RateLimiter::new(10, Duration::from_secs(60)),
         metrics: Metrics::default(),
     });
 

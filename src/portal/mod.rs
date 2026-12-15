@@ -218,7 +218,15 @@ async fn authorize_guest(
     Form(form): Form<AuthForm>,
 ) -> Response {
     let ip = client_ip(&headers, addr);
-    if !state.portal_limiter.check(&ip) {
+    if !crate::db::check_rate_limit(
+        &state.pool,
+        "portal-auth",
+        &ip,
+        10,
+        crate::db::RATE_LIMIT_WINDOW_SEC,
+    )
+    .await
+    {
         state.metrics.portal_auth_rate_limited();
         warn!(ip = %ip, "Trop de tentatives d'authentification, requête rejetée");
         return (

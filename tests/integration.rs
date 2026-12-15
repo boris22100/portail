@@ -3,10 +3,8 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
-use captive_portal::{
-    admin, config::AppConfig, db, metrics::Metrics, portal, ratelimit::RateLimiter, AppState,
-};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use captive_portal::{admin, config::AppConfig, db, metrics::Metrics, portal, AppState};
+use std::{net::SocketAddr, sync::Arc};
 use tower::ServiceExt;
 
 struct TestApp {
@@ -43,9 +41,6 @@ async fn setup() -> TestApp {
         pool,
         config,
         driver: None,
-        admin_sessions: admin::SessionStore::default(),
-        admin_limiter: RateLimiter::new(100, Duration::from_secs(60)),
-        portal_limiter: RateLimiter::new(100, Duration::from_secs(60)),
         metrics: Metrics::default(),
     });
     TestApp {

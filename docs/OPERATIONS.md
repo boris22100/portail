@@ -75,8 +75,11 @@ La clé maître protège les vouchers (SHA-256 + pepper) et chiffre les identifi
 
 ## Limites connues
 
-- **Mono-instance** : les sessions d'administration et les compteurs de rate limiting vivent
-  en mémoire. Un déploiement multi-réplicas nécessiterait de les persister (roadmap).
+- **Multi-réplicas horizontal** : les sessions d'administration et les compteurs de rate limiting
+  sont désormais persistés en base (tables `admin_sessions` et `rate_limit`, migration 0003) :
+  ils survivent aux redémarrages et à la rotation des instances. En revanche, un déploiement
+  multi-réplicas complet suppose un backend partagé (par exemple PostgreSQL) ; SQLite avec un
+  seul fichier partagé n'est pas recommandé au-delà d'une instance par volume.
 - **SQLite** : adapté aux sites d'une taille raisonnable ; pas de haute disponibilité native.
 - La MAC du client est fournie par le flux du portail captif UniFi et validée en format, mais
   elle reste spooﬁable par un client malveillant du même réseau (limite inhérente au modèle

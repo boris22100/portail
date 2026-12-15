@@ -15,8 +15,5 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub config: config::AppConfig,
     pub driver: Option<Arc<dyn drivers::CaptiveDriver>>,
-    pub admin_sessions: admin::SessionStore,
-    pub admin_limiter: ratelimit::RateLimiter,
-    pub portal_limiter: ratelimit::RateLimiter,
     pub metrics: metrics::Metrics,
 }

@@ -152,8 +152,71 @@ pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64, audit_r
                 Err(e) => error!(error = %e, "Échec de la purge du journal d'audit"),
                 _ => {}
             }
+            match sqlx::query("DELETE FROM admin_sessions WHERE last_seen < ?")
+                .bind(now_ts() - 86400)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des sessions admin expirées effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge des sessions admin"),
+                _ => {}
+            }
+            match sqlx::query("DELETE FROM rate_limit WHERE window_start < ?")
+                .bind(now_ts() / RATE_LIMIT_WINDOW_SEC - 2)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des fenêtres de rate limiting effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge du rate limiting"),
+                _ => {}
+            }
         }
     });
+}
+
+/// Fenêtre (en secondes) des compteurs de rate limiting stockés en base
+pub const RATE_LIMIT_WINDOW_SEC: i64 = 60;
+
+/// Vérification du rate limiting en base, fenêtre fixe de `window_sec` secondes.
+/// Retourne false si la limite `max` est dépassée pour (namespace, identity).
+/// Échoue ouvert en cas d'erreur de base de données.
+pub async fn check_rate_limit(
+    pool: &SqlitePool,
+    namespace: &str,
+    identity: &str,
+    max: u32,
+    window_sec: i64,
+) -> bool {
+    let now = now_ts();
+    let window_start = now.div_euclid(window_sec);
+    let key = format!("{namespace}:{identity}");
+    let count: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO rate_limit (key, window_start, count) VALUES (?, ?, 1)
+         ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+         RETURNING count",
+    )
+    .bind(&key)
+    .bind(window_start)
+    .fetch_one(pool)
+    .await
+    .ok();
+    match count {
+        Some(c) => c <= max as i64,
+        None => {
+            error!(key = %key, "Rate limiting indisponible : échec ouvert");
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -179,5 +242,17 @@ mod tests {
         assert_eq!(parse_datetime_local("2026-12-15"), None);
         assert_eq!(parse_datetime_local("abc"), None);
         assert_eq!(parse_datetime_local("2026-12-15T25:00"), None);
+    }
+
+    #[tokio::test]
+    async fn test_check_rate_limit_blocks_after_max() {
+        let pool = SqlitePool::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for _ in 0..3 {
+            assert!(check_rate_limit(&pool, "test", "1.2.3.4", 3, 60).await);
+        }
+        assert!(!check_rate_limit(&pool, "test", "1.2.3.4", 3, 60).await);
+        assert!(check_rate_limit(&pool, "test", "5.6.7.8", 3, 60).await);
+        assert!(check_rate_limit(&pool, "autre-namespace", "1.2.3.4", 3, 60).await);
     }
 }
