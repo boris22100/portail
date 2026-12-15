@@ -102,7 +102,11 @@ jobs:
             -b /tmp/jar.txt http://127.0.0.1:8081/login
           COOKIE=$(awk '/admin_session/ {print $6"="$7}' /tmp/jar.txt)
           cat > /tmp/pa11y-admin.json <<EOF
-          {"headers": {"Cookie": "$COOKIE"}, "timeout": 30000}
+          {
+            "headers": {"Cookie": "$COOKIE"},
+            "timeout": 30000,
+            "chromeLaunchConfig": {"args": ["--no-sandbox", "--disable-setuid-sandbox"]}
+          }
           EOF
           for page in / /vouchers /sessions /privacy /audit /login; do
             npx --yes pa11y --config /tmp/pa11y-admin.json --standard WCAG2AA \
