@@ -1,9 +1,10 @@
 use crate::{
+    audit::log_event,
     crypto::{
         constant_time_eq, escape_html, generate_session_token, generate_voucher_code, hash_password,
         hash_voucher,
     },
-    db::{get_setting, now_ts, set_setting},
+    db::{get_setting, now_ts, parse_datetime_local, set_setting},
     ratelimit::client_ip,
     AppState,
 };
@@ -21,6 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tower_http::set_header::SetResponseHeaderLayer;
+use tracing::warn;
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
 
@@ -77,6 +79,19 @@ pub struct SettingsForm {
 pub struct VoucherForm {
     pub duration_minutes: u32,
     pub max_devices: u32,
+    pub expires_at: Option<String>,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteVoucherForm {
+    pub code_hash: String,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct RevokeSessionForm {
+    pub id: String,
     pub _csrf: String,
 }
 
@@ -110,9 +125,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/settings", post(save_settings))
+        .route("/vouchers", get(vouchers_page))
         .route("/vouchers", post(create_voucher))
+        .route("/vouchers/delete", post(delete_voucher))
+        .route("/sessions", get(sessions_page))
+        .route("/sessions/revoke", post(revoke_session))
         .route("/privacy", get(privacy_page))
         .route("/privacy/delete", post(delete_guest_data))
+        .route("/audit", get(audit_page))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
@@ -182,8 +202,14 @@ const BASE_STYLE: &str = r#"
   button{margin-top:1.1rem;padding:.7rem 1.3rem;background:var(--accent);color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer}
   table{width:100%;border-collapse:collapse;margin-top:1rem;font-size:.9rem}
   th,td{border:1px solid var(--border);padding:.5rem;text-align:left}
+  nav{margin-bottom:1.5rem}
+  nav a{color:var(--accent);margin-right:1rem;text-decoration:none;font-weight:600}
   .err{background:var(--err-bg);color:var(--err-text);padding:.75rem;border-radius:8px;margin-bottom:1rem;font-size:.9rem}
 "#;
+
+fn nav_html() -> &'static str {
+    "<nav><a href=\"/\">Tableau de bord</a><a href=\"/vouchers\">Vouchers</a><a href=\"/sessions\">Sessions</a><a href=\"/privacy\">RGPD</a><a href=\"/audit\">Audit</a></nav>"
+}
 
 async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if get_cookie(&headers, "admin_session")
@@ -247,6 +273,14 @@ async fn login_submit(
     let user_ok = constant_time_eq(&form.username, &state.config.admin_user);
     let pass_ok = constant_time_eq(&form.password, &state.config.admin_password);
     if !(user_ok && pass_ok) {
+        log_event(
+            &state.pool,
+            state.config.syslog_host.as_deref(),
+            &form.username,
+            "login_failed",
+            &format!("ip={ip}"),
+        )
+        .await;
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Basic realm=\"Captive Admin\"")],
@@ -256,6 +290,14 @@ async fn login_submit(
     }
     let (token, _) = state.admin_sessions.create();
     let secure = is_https(&headers);
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &form.username,
+        "login",
+        &format!("ip={ip}"),
+    )
+    .await;
     let mut resp = Redirect::to("/").into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, session_cookie(&token, secure));
@@ -279,6 +321,14 @@ async fn logout(
         return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
     }
     state.admin_sessions.remove(&token);
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &state.config.admin_user,
+        "logout",
+        "",
+    )
+    .await;
     let mut resp = Redirect::to("/login").into_response();
     resp.headers_mut()
         .append(header::SET_COOKIE, expired_cookie("admin_session"));
@@ -318,6 +368,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 </head>
 <body>
   <main>
+    {nav}
     <h1>Administration BoWiz Portail</h1>
     <p>Sessions actives : <strong>{active_sessions}</strong></p>
 
@@ -329,6 +380,8 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <input id="v_dur" type="number" name="duration_minutes" value="120" required>
         <label for="v_dev">Appareils max</label>
         <input id="v_dev" type="number" name="max_devices" value="1" required>
+        <label for="v_exp">Expire le (optionnel)</label>
+        <input id="v_exp" type="datetime-local" name="expires_at">
         <button type="submit">Créer un voucher</button>
       </form>
     </section>
@@ -360,11 +413,6 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     </section>
 
     <section>
-      <h2>Données personnelles (RGPD)</h2>
-      <p><a href="/privacy">Rechercher, exporter ou effacer les données</a> associées à une adresse MAC.</p>
-    </section>
-
-    <section>
       <h2>Session</h2>
       <form method="post" action="/logout">
         <input type="hidden" name="_csrf" value="{csrf}">
@@ -373,7 +421,8 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     </section>
   </main>
 </body>
-</html>"#
+</html>"#,
+        nav = nav_html(),
     );
     Html(html).into_response()
 }
@@ -507,6 +556,7 @@ async fn privacy_page(
 </head>
 <body>
   <main>
+    {nav}
     <h1>Données personnelles (RGPD)</h1>
     <p><a href="/">Retour au tableau de bord</a></p>
 
@@ -535,7 +585,256 @@ async fn privacy_page(
     </section>
   </main>
 </body>
-</html>"#
+</html>"#,
+        nav = nav_html(),
+    );
+    Html(html).into_response()
+}
+
+async fn vouchers_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    type VoucherRow = (String, String, i64, i64, i64, Option<i64>, i64);
+    let rows: Vec<VoucherRow> = sqlx::query_as(
+        "SELECT code_hash, code_prefix, duration_minutes, max_devices, used_count, expires_at, created_at
+         FROM vouchers ORDER BY created_at DESC LIMIT 100",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut rows_html = String::new();
+    for (code_hash, prefix, dur, max_dev, used, exp, created) in &rows {
+        let expired = exp.map(|e| e <= now_ts()).unwrap_or(false);
+        let status = if expired {
+            "expiré"
+        } else if used >= max_dev {
+            "épuisé"
+        } else {
+            "actif"
+        };
+        let exp_display = exp.map(|e| e.to_string()).unwrap_or_else(|| "—".into());
+        rows_html.push_str(&format!(
+            r#"<tr><td>{prefix}…</td><td>{dur} min</td><td>{used}/{max_dev}</td><td>{exp_display}</td><td>{created}</td><td>{status}</td><td><form method="post" action="/vouchers/delete" style="margin:0"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="code_hash" value="{code_hash}"><button type="submit">Supprimer</button></form></td></tr>"#,
+        ));
+    }
+    if rows_html.is_empty() {
+        rows_html = "<tr><td colspan=\"7\">Aucun voucher.</td></tr>".into();
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vouchers - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>Bons d'accès (Vouchers)</h1>
+    <section>
+      <table>
+        <thead><tr><th scope="col">Code</th><th scope="col">Durée</th><th scope="col">Utilisation</th><th scope="col">Expire à</th><th scope="col">Créé à</th><th scope="col">Statut</th><th scope="col">Action</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(),
+    );
+    Html(html).into_response()
+}
+
+async fn delete_voucher(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<DeleteVoucherForm>,
+) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&csrf, &form._csrf) {
+        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+    }
+    let res = sqlx::query("DELETE FROM vouchers WHERE code_hash = ?")
+        .bind(&form.code_hash)
+        .execute(&state.pool)
+        .await;
+    match res {
+        Ok(r) if r.rows_affected() > 0 => {
+            let prefix: String = form.code_hash.chars().take(4).collect();
+            log_event(
+                &state.pool,
+                state.config.syslog_host.as_deref(),
+                &state.config.admin_user,
+                "voucher_deleted",
+                &format!("prefix={prefix}"),
+            )
+            .await;
+            Redirect::to("/vouchers").into_response()
+        }
+        Ok(_) => (StatusCode::NOT_FOUND, "Voucher introuvable").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Erreur de suppression").into_response(),
+    }
+}
+
+async fn sessions_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let rows: Vec<(String, String, Option<String>, String, String, i64)> = sqlx::query_as(
+        "SELECT id, client_mac, ap_mac, site, auth_method, expires_at
+         FROM sessions WHERE expires_at > ? ORDER BY authorized_at DESC LIMIT 100",
+    )
+    .bind(now_ts())
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut rows_html = String::new();
+    for (id, mac, ap, site, method, exp) in &rows {
+        rows_html.push_str(&format!(
+            r#"<tr><td>{mac}</td><td>{ap}</td><td>{site}</td><td>{method}</td><td>{exp}</td><td><form method="post" action="/sessions/revoke" style="margin:0"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="id" value="{id}"><button type="submit">Révoquer</button></form></td></tr>"#,
+            mac = escape_html(mac),
+            ap = escape_html(&ap.clone().unwrap_or_default()),
+            site = escape_html(site),
+            method = escape_html(method),
+        ));
+    }
+    if rows_html.is_empty() {
+        rows_html = "<tr><td colspan=\"6\">Aucune session active.</td></tr>".into();
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sessions - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>Sessions actives</h1>
+    <section>
+      <table>
+        <thead><tr><th scope="col">Client MAC</th><th scope="col">AP</th><th scope="col">Site</th><th scope="col">Méthode</th><th scope="col">Expire à</th><th scope="col">Action</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(),
+    );
+    Html(html).into_response()
+}
+
+async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<RevokeSessionForm>,
+) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&csrf, &form._csrf) {
+        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+    }
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT client_mac, site FROM sessions WHERE id = ?")
+            .bind(&form.id)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+
+    let Some((mac, site)) = row else {
+        return (StatusCode::NOT_FOUND, "Session introuvable").into_response();
+    };
+
+    let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(&form.id)
+        .execute(&state.pool)
+        .await;
+
+    if let Some(driver) = &state.driver {
+        if !site.is_empty() {
+            if let Err(e) = driver.revoke(&mac, &site).await {
+                warn!(error = %e, mac = %mac, "Échec de la révocation côté contrôleur Wi-Fi");
+            }
+        }
+    }
+
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &state.config.admin_user,
+        "session_revoked",
+        &format!("mac={mac} site={site}"),
+    )
+    .await;
+    Redirect::to("/sessions").into_response()
+}
+
+async fn audit_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_auth(&state, &headers).await {
+        return resp;
+    }
+
+    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT ts, actor, action, details FROM audit_log ORDER BY ts DESC, id DESC LIMIT 100",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut rows_html = String::new();
+    for (ts, actor, action, details) in &rows {
+        rows_html.push_str(&format!(
+            "<tr><td>{ts}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            escape_html(actor),
+            escape_html(action),
+            escape_html(details)
+        ));
+    }
+    if rows_html.is_empty() {
+        rows_html = "<tr><td colspan=\"4\">Aucun événement.</td></tr>".into();
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Audit - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>Journal d'audit</h1>
+    <p>100 derniers événements (horodatage Unix). Les mêmes événements sont émis dans les logs JSON et, si <code>SYSLOG_HOST</code> est défini, vers votre serveur syslog.</p>
+    <section>
+      <table>
+        <thead><tr><th scope="col">Horodatage</th><th scope="col">Acteur</th><th scope="col">Action</th><th scope="col">Détails</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(),
     );
     Html(html).into_response()
 }
@@ -560,7 +859,17 @@ async fn delete_guest_data(
         .execute(&state.pool)
         .await;
     match res {
-        Ok(_) => Redirect::to(&format!("/privacy?mac={}", form.mac)).into_response(),
+        Ok(r) => {
+            log_event(
+                &state.pool,
+                state.config.syslog_host.as_deref(),
+                &state.config.admin_user,
+                "gdpr_delete",
+                &format!("mac={} sessions={}", form.mac, r.rows_affected()),
+            )
+            .await;
+            Redirect::to(&format!("/privacy?mac={}", form.mac)).into_response()
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Erreur de suppression").into_response(),
     }
 }
@@ -593,6 +902,14 @@ async fn save_settings(
             let _ = set_setting(&state.pool, "guest_password_hash", &hashed).await;
         }
     }
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &state.config.admin_user,
+        "settings_updated",
+        "",
+    )
+    .await;
     Redirect::to("/").into_response()
 }
 
@@ -608,20 +925,37 @@ async fn create_voucher(
     if !constant_time_eq(&csrf, &form._csrf) {
         return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
     }
+    let expires_at = match form.expires_at.as_deref().filter(|s| !s.is_empty()) {
+        Some(dt) => match parse_datetime_local(dt) {
+            Some(ts) => Some(ts),
+            None => return (StatusCode::BAD_REQUEST, "Date d'expiration invalide").into_response(),
+        },
+        None => None,
+    };
     let code = generate_voucher_code();
     let hash = hash_voucher(&code, &state.config.master_key);
     let prefix = &code[..4];
 
     let _ = sqlx::query(
-        "INSERT INTO vouchers (code_hash, code_prefix, duration_minutes, max_devices, created_at)
-         VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO vouchers (code_hash, code_prefix, duration_minutes, max_devices, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(&hash)
     .bind(prefix)
     .bind(form.duration_minutes as i64)
     .bind(form.max_devices as i64)
+    .bind(expires_at)
     .bind(now_ts())
     .execute(&state.pool)
+    .await;
+
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &state.config.admin_user,
+        "voucher_created",
+        &format!("prefix={prefix} duration={}min devices={} expires_at={:?}", form.duration_minutes, form.max_devices, expires_at),
+    )
     .await;
 
     Html(format!(

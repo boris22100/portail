@@ -64,6 +64,31 @@ pub fn is_valid_mac(mac: &str) -> bool {
     parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+pub fn redirect_host(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..host_end];
+    let host = match authority.rsplit_once('@') {
+        Some((_, h)) => h,
+        None => authority,
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
+pub fn is_redirect_allowed(url: &str, allowed_hosts: &[String]) -> bool {
+    match redirect_host(url) {
+        Some(host) => allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(&host)),
+        None => false,
+    }
+}
+
 fn theme_css(theme: &str, primary_color: &str) -> String {
     match theme {
         "dark" => format!(
@@ -260,8 +285,8 @@ async fn authorize_guest(
     let now = now_ts();
     let expires = now + (grant.duration_minutes as i64 * 60);
     let _ = sqlx::query(
-        "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version)
-         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1')",
+        "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
+         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1', ?)",
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&form.client_mac)
@@ -269,14 +294,18 @@ async fn authorize_guest(
     .bind(auth_method)
     .bind(now)
     .bind(expires)
+    .bind(&site)
     .execute(&state.pool)
     .await;
 
     info!(mac = %form.client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
 
-    if redir.starts_with("http://") || redir.starts_with("https://") {
+    if is_redirect_allowed(&redir, &state.config.allowed_redirect_hosts) {
         Redirect::to(&redir).into_response()
     } else {
+        if !redir.is_empty() {
+            warn!(redirect = %redir, "Redirection ignorée : hôte absent de ALLOWED_REDIRECT_HOSTS");
+        }
         Html("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Connecté</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>Connecté !</h1><p>Vous avez maintenant accès à Internet.</p></main></body></html>").into_response()
     }
 }
@@ -291,5 +320,26 @@ mod tests {
         assert!(is_valid_mac("00:1A:2B:3C:4D:5E"));
         assert!(!is_valid_mac("aa:bb:cc:dd:ee"));
         assert!(!is_valid_mac("zz:bb:cc:dd:ee:ff"));
+    }
+
+    #[test]
+    fn test_redirect_host() {
+        assert_eq!(redirect_host("https://Example.com/path?x=1"), Some("example.com".into()));
+        assert_eq!(redirect_host("http://evil.com:8080@good.com/"), Some("good.com".into()));
+        assert_eq!(redirect_host("https://good.com"), Some("good.com".into()));
+        assert_eq!(redirect_host("/relative/path"), None);
+        assert_eq!(redirect_host("javascript:alert(1)"), None);
+        assert_eq!(redirect_host(""), None);
+    }
+
+    #[test]
+    fn test_redirect_allowed() {
+        let allowed = vec!["example.com".to_string(), "wifi.monsite.fr".to_string()];
+        assert!(is_redirect_allowed("https://example.com/a", &allowed));
+        assert!(is_redirect_allowed("http://EXAMPLE.com/a", &allowed));
+        assert!(is_redirect_allowed("https://wifi.monsite.fr", &allowed));
+        assert!(!is_redirect_allowed("https://evil.com/a", &allowed));
+        assert!(!is_redirect_allowed("https://sub.example.com.evil.com/", &allowed));
+        assert!(!is_redirect_allowed("/local", &allowed));
     }
 }

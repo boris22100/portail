@@ -33,6 +33,8 @@ impl UnifiDriver {
         let client = Client::builder()
             .cookie_store(true)
             .danger_accept_invalid_certs(self.insecure_tls)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
             .build()?;
 
         let login_url = if self.is_unifi_os {
