@@ -1,7 +1,7 @@
+use crate::db::DbPool;
 use anyhow::Result;
 use captive_portal::drivers::{unifi::UnifiDriver, CaptiveDriver};
 use captive_portal::{admin, config::AppConfig, db, metrics::Metrics, AppState};
-use sqlx::SqlitePool;
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 /// Résout un identifiant UniFi : la variable d'environnement est prioritaire et
 /// persistée chiffrée en base ; sinon lecture déchiffrée depuis la base.
 async fn resolve_credential(
-    pool: &SqlitePool,
+    pool: &DbPool,
     key: &str,
     env_var: &str,
     env_value: Option<&String>,
@@ -54,7 +54,15 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = AppConfig::from_env()?;
-    let pool = db::init_db(&cfg.db_path).await?;
+    let pool = match cfg.db_backend.as_str() {
+        "postgres" => match &cfg.database_url {
+            Some(url) => db::init_db_from_url(url).await?,
+            None => anyhow::bail!(
+                "DB_BACKEND=postgres exige DATABASE_URL (postgresql://…). Exemple : postgresql://portail:motdepasse@localhost:5432/portail"
+            ),
+        },
+        _ => db::init_db(&cfg.db_path).await?,
+    };
     admin::ensure_bootstrap_admin(&pool, &cfg.admin_user, &cfg.admin_password).await?;
     db::spawn_gdpr_purge_task(
         pool.clone(),

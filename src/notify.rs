@@ -1,7 +1,7 @@
 use crate::db::now_ts;
+use crate::db::DbPool;
 use crate::drivers::{AuthGrant, CaptiveDriver, GuestRequest};
 use serde_json::json;
-use sqlx::SqlitePool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{error, info, warn};
@@ -79,7 +79,7 @@ pub async fn send_webhook(
 
 /// File d'attente des autorisations à rejouer quand le contrôleur revient
 pub async fn enqueue_pending_authorization(
-    pool: &SqlitePool,
+    pool: &DbPool,
     req: &GuestRequest,
     grant: &AuthGrant,
     expires_at: i64,
@@ -107,7 +107,7 @@ pub async fn enqueue_pending_authorization(
 
 /// Tâche de fond : rejoue les autorisations en attente tant que la session n'a pas expiré
 pub fn spawn_driver_retry_task(
-    pool: SqlitePool,
+    pool: crate::db::DbPool,
     driver: Arc<dyn CaptiveDriver>,
     health: Arc<Mutex<DriverHealth>>,
     webhook_url: Option<String>,

@@ -1,12 +1,20 @@
 use anyhow::Result;
-use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
-    SqlitePool,
-};
-use std::{
-    str::FromStr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use sqlx::any::AnyPoolOptions;
+
+/// Pool de base de données multi-backend : SQLite (défaut) ou PostgreSQL
+pub type DbPool = sqlx::AnyPool;
+
+static INSTALL_ANY_DRIVERS: std::sync::Once = std::sync::Once::new();
+
+pub fn ensure_any_drivers() {
+    INSTALL_ANY_DRIVERS.call_once(|| {
+        sqlx::any::install_default_drivers();
+    });
+}
+
+pub const SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
+pub const POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::{error, info};
 
 pub fn now_ts() -> i64 {
@@ -43,22 +51,56 @@ pub fn parse_datetime_local(s: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60)
 }
 
-pub async fn init_db(db_path: &str) -> Result<SqlitePool> {
-    let opts = SqliteConnectOptions::from_str(&format!("sqlite://{db_path}"))?
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .foreign_keys(true);
+/// Ouvre une base SQLite (créée si absente) : DB_PATH
+pub async fn init_db(db_path: &str) -> Result<DbPool> {
+    init_db_from_url(&format!("sqlite://{db_path}?mode=rwc")).await
+}
 
-    let pool = SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect_with(opts)
-        .await?;
-
-    sqlx::migrate!("./migrations").run(&pool).await?;
+/// Ouvre une base depuis une URL : `sqlite://chemin` ou `postgres://…` (DATABASE_URL).
+/// Les pragmas SQLite sont posés à chaque nouvelle connexion du pool.
+pub async fn init_db_from_url(url: &str) -> Result<DbPool> {
+    ensure_any_drivers();
+    let is_sqlite = url.starts_with("sqlite");
+    let mut opts = AnyPoolOptions::new().max_connections(5);
+    if is_sqlite {
+        opts = opts.after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("PRAGMA journal_mode=WAL")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("PRAGMA foreign_keys=ON")
+                    .execute(&mut *conn)
+                    .await?;
+                sqlx::query("PRAGMA busy_timeout=5000")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        });
+    }
+    let pool = opts.connect(url).await?;
+    let migrator: &sqlx::migrate::Migrator = if is_sqlite {
+        &SQLITE_MIGRATOR
+    } else {
+        &POSTGRES_MIGRATOR
+    };
+    migrator.run(&pool).await?;
     Ok(pool)
 }
 
-pub async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
+/// Pool de test : SQLite en mémoire, une seule connexion (les bases :memory:
+/// sont par connexion)
+#[cfg(test)]
+pub async fn test_pool() -> DbPool {
+    ensure_any_drivers();
+    AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap()
+}
+
+pub async fn get_setting(pool: &DbPool, key: &str) -> Option<String> {
     sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
         .bind(key)
         .fetch_optional(pool)
@@ -67,7 +109,7 @@ pub async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
         .flatten()
 }
 
-pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()> {
+pub async fn set_setting(pool: &DbPool, key: &str, value: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO settings (key, value, is_encrypted) VALUES (?, ?, 0)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -80,7 +122,7 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
 }
 
 pub async fn set_setting_encrypted(
-    pool: &SqlitePool,
+    pool: &DbPool,
     key: &str,
     value: &str,
     master_key: &[u8; 32],
@@ -98,7 +140,7 @@ pub async fn set_setting_encrypted(
 }
 
 pub async fn get_setting_decrypted(
-    pool: &SqlitePool,
+    pool: &DbPool,
     key: &str,
     master_key: &[u8; 32],
 ) -> Option<String> {
@@ -117,7 +159,7 @@ pub async fn get_setting_decrypted(
 }
 
 /// Tâche de fond RGPD : purge automatique des sessions expirées
-pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64, audit_retention_sec: i64) {
+pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_retention_sec: i64) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -206,7 +248,7 @@ pub const RATE_LIMIT_WINDOW_SEC: i64 = 60;
 /// Échoue ouvert en cas d'erreur de base de données.
 /// Incrémente le compteur et retourne sa valeur dans la fenêtre courante
 pub async fn rate_limit_hit(
-    pool: &SqlitePool,
+    pool: &DbPool,
     namespace: &str,
     identity: &str,
     window_sec: i64,
@@ -234,7 +276,7 @@ pub async fn rate_limit_hit(
 }
 
 pub async fn check_rate_limit(
-    pool: &SqlitePool,
+    pool: &DbPool,
     namespace: &str,
     identity: &str,
     max: u32,
@@ -270,8 +312,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_check_rate_limit_blocks_after_max() {
-        let pool = SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = test_pool().await;
+        SQLITE_MIGRATOR.run(&pool).await.unwrap();
         for _ in 0..3 {
             assert!(check_rate_limit(&pool, "test", "1.2.3.4", 3, 60).await);
         }

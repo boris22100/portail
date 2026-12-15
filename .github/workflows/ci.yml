@@ -73,6 +73,37 @@ jobs:
       - name: Exercice de restauration (sauvegarde → perte → restauration → healthz + login)
         run: ./scripts/restore-drill.sh
 
+  postgres-smoke:
+    runs-on: ubuntu-latest
+    needs: test-and-security
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: portail
+          POSTGRES_PASSWORD: portail-ci
+          POSTGRES_DB: portail
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U portail"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://portail:portail-ci@localhost:5432/portail
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Smoke PostgreSQL (healthz + connexion admin)
+        run: ./scripts/pg-smoke.sh
+
   a11y-and-image-scan:
     runs-on: ubuntu-latest
     needs: test-and-security

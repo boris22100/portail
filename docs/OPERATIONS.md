@@ -10,7 +10,9 @@ maître, collecte des journaux d'audit et variables de configuration.
 | `ADMIN_USER` | `admin` | Identifiant de l'interface d'administration |
 | `ADMIN_PASSWORD` | — (obligatoire) | Mot de passe admin (≥ 12 caractères, valeurs par défaut refusées) |
 | `MASTER_KEY_FILE` | `secrets/master.key` | Clé maître hex 32 octets (pepper vouchers + chiffrement au repos) |
-| `DB_PATH` | `data/portal.db` | Base SQLite (WAL) |
+| `DB_PATH` | `data/portal.db` | Base SQLite (WAL) — ignoré si `DB_BACKEND=postgres` |
+| `DB_BACKEND` | `sqlite` | Backend de base de données : `sqlite` ou `postgres` |
+| `DATABASE_URL` | — | URL PostgreSQL (`postgresql://utilisateur:motdepasse@hôte:5432/portail`), obligatoire si `DB_BACKEND=postgres` |
 | `PORTAL_LISTEN` | `0.0.0.0:8080` | Écoute du portail invité |
 | `ADMIN_LISTEN` | `0.0.0.0:8081` | Écoute de l'administration (réseau privé / VPN uniquement) |
 | `ALLOWED_REDIRECT_HOSTS` | — | Liste d'hôtes autorisés pour la redirection post-connexion (aucune redirection externe si vide) |
@@ -22,6 +24,8 @@ maître, collecte des journaux d'audit et variables de configuration.
 | `UNIFI_INSECURE_TLS` | `false` | ⚠️ Désactive la validation TLS du contrôleur (WARN au démarrage) |
 
 ## Sauvegarde et restauration
+
+### SQLite (défaut)
 
 La base est SQLite en mode WAL. Pour une sauvegarde cohérente à chaud, utilisez le commande
 `sqlite3` avec le checkpoint WAL :
@@ -41,6 +45,29 @@ UnityFi et vérifie les vouchers — **sauvegardez `secrets/master.key` séparé
 
 Plan recommandé : sauvegarde quotidienne de la base + copie hors site de la clé maître,
 test de restauration trimestriel.
+
+### PostgreSQL (`DB_BACKEND=postgres`)
+
+Définissez `DB_BACKEND=postgres` et `DATABASE_URL` (ex. `postgresql://portail:motdepasse@postgres:5432/portail`).
+Les migrations 0001 à 0005 sont appliquées automatiquement au démarrage (`_sqlx_migrations`).
+
+Sauvegarde cohérente à chaud :
+
+```bash
+pg_dump --format=custom --file=/backups/portail.dump "$DATABASE_URL"
+```
+
+Restauration :
+
+```bash
+pg_restore --clean --if-exists --dbname "$DATABASE_URL" /backups/portail.dump
+```
+
+Comme pour SQLite, la clé maître (`secrets/master.key`) reste requise pour déchiffrer les
+secrets UniFi et vérifier les vouchers : **sauvegardez-la séparément de la base**.
+
+PostgreSQL lève la limite mono-instance : plusieurs réplicas peuvent partager le même backend
+pour les sessions admin, le rate limiting et la file des autorisations en attente.
 
 ## Rotation de la clé maître
 
@@ -75,12 +102,13 @@ La clé maître protège les vouchers (SHA-256 + pepper) et chiffre les identifi
 
 ## Limites connues
 
-- **Multi-réplicas horizontal** : les sessions d'administration et les compteurs de rate limiting
-  sont désormais persistés en base (tables `admin_sessions` et `rate_limit`, migration 0003) :
-  ils survivent aux redémarrages et à la rotation des instances. En revanche, un déploiement
-  multi-réplicas complet suppose un backend partagé (par exemple PostgreSQL) ; SQLite avec un
-  seul fichier partagé n'est pas recommandé au-delà d'une instance par volume.
-- **SQLite** : adapté aux sites d'une taille raisonnable ; pas de haute disponibilité native.
+- **Multi-réplicas horizontal** : les sessions d'administration, les compteurs de rate limiting
+  et la file des autorisations en attente sont persistés en base : ils survivent aux
+  redémarrages et à la rotation des instances. Pour un déploiement multi-réplicas complet,
+  utilisez `DB_BACKEND=postgres` (backend partagé) ; SQLite reste adapté à une instance par
+  volume.
+- **SQLite** : adapté aux sites d'une taille raisonnable ; pas de haute disponibilité native
+  (préférer PostgreSQL pour la HA).
 - La MAC du client est fournie par le flux du portail captif UniFi et validée en format, mais
   elle reste spooﬁable par un client malveillant du même réseau (limite inhérente au modèle
   external captive portal).

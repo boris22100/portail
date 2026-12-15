@@ -10,11 +10,10 @@ pub mod notify;
 pub mod portal;
 pub mod ratelimit;
 
-use sqlx::SqlitePool;
 use std::sync::Arc;
 
 pub struct AppState {
-    pub pool: SqlitePool,
+    pub pool: db::DbPool,
     pub config: config::AppConfig,
     pub driver: Option<Arc<dyn drivers::CaptiveDriver>>,
     pub driver_health: Arc<std::sync::Mutex<notify::DriverHealth>>,

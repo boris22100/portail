@@ -16,6 +16,8 @@ struct TestApp {
 fn test_config(master_key: [u8; 32]) -> AppConfig {
     AppConfig {
         db_path: String::new(),
+        db_backend: "sqlite".into(),
+        database_url: None,
         portal_listen: "127.0.0.1:0".into(),
         admin_listen: "127.0.0.1:0".into(),
         master_key,

@@ -29,7 +29,7 @@ const SESSION_TTL_SEC: i64 = 8 * 3600;
 /// Le jeton est stocké hashé avec la clé maître (pepper) : une fuite de la
 /// base ne permet pas de rejouer les cookies de session.
 pub async fn create_session(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::DbPool,
     master_key: &[u8; 32],
     username: &str,
 ) -> Result<(String, String), sqlx::Error> {
@@ -62,7 +62,7 @@ pub struct AdminSession {
 /// rafraîchit `last_seen` et purge opportunément les sessions expirées.
 /// Une session liée à un compte supprimé est refusée.
 pub async fn session_info(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::DbPool,
     master_key: &[u8; 32],
     token: &str,
 ) -> Option<AdminSession> {
@@ -105,7 +105,7 @@ pub async fn session_info(
 }
 
 /// Supprime la session admin correspondant au jeton.
-pub async fn remove_session(pool: &sqlx::SqlitePool, master_key: &[u8; 32], token: &str) {
+pub async fn remove_session(pool: &crate::db::DbPool, master_key: &[u8; 32], token: &str) {
     let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
         .bind(hash_token(token, master_key))
         .execute(pool)
@@ -113,7 +113,7 @@ pub async fn remove_session(pool: &sqlx::SqlitePool, master_key: &[u8; 32], toke
 }
 
 /// Invalide toutes les sessions d'un compte (rotation de mot de passe, 2FA)
-pub async fn revoke_user_sessions(pool: &sqlx::SqlitePool, username: &str) {
+pub async fn revoke_user_sessions(pool: &crate::db::DbPool, username: &str) {
     let _ = sqlx::query("DELETE FROM admin_sessions WHERE username = ?")
         .bind(username)
         .execute(pool)
@@ -825,7 +825,7 @@ struct SessionRecord {
 }
 
 async fn fetch_sessions(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::DbPool,
     mac: &str,
 ) -> Result<Vec<SessionRecord>, sqlx::Error> {
     let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(
@@ -1588,7 +1588,7 @@ fn valid_username(u: &str) -> bool {
 }
 
 pub async fn ensure_bootstrap_admin(
-    pool: &sqlx::SqlitePool,
+    pool: &crate::db::DbPool,
     username: &str,
     password: &str,
 ) -> Result<()> {
@@ -1624,7 +1624,7 @@ pub async fn ensure_bootstrap_admin(
     Ok(())
 }
 
-async fn count_admins(pool: &sqlx::SqlitePool) -> i64 {
+async fn count_admins(pool: &crate::db::DbPool) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'admin'")
         .fetch_one(pool)
         .await
@@ -2141,7 +2141,7 @@ async fn totp_setup_page(
 /// Sondage de santé pour l'orchestrateur / load balancer (sans authentification).
 /// 200 si la base répond ; statut `degraded` si le contrôleur Wi-Fi est en échec.
 async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM settings")
         .fetch_one(&state.pool)
         .await
         .is_ok();
@@ -2230,8 +2230,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_store_roundtrip() {
-        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::test_pool().await;
+        sqlx::migrate!("./migrations/sqlite")
+            .run(&pool)
+            .await
+            .unwrap();
         let key = [7u8; 32];
         sqlx::query(
             "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES ('admin', 'x', 'admin', 0)",
@@ -2250,16 +2253,22 @@ mod tests {
 
     #[tokio::test]
     async fn test_session_store_unknown_token() {
-        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::test_pool().await;
+        sqlx::migrate!("./migrations/sqlite")
+            .run(&pool)
+            .await
+            .unwrap();
         let key = [7u8; 32];
         assert_eq!(session_info(&pool, &key, "inexistant").await, None);
     }
 
     #[tokio::test]
     async fn test_session_wrong_master_key() {
-        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
-        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let pool = crate::db::test_pool().await;
+        sqlx::migrate!("./migrations/sqlite")
+            .run(&pool)
+            .await
+            .unwrap();
         let (token, _) = create_session(&pool, &[1u8; 32], "admin").await.unwrap();
         assert_eq!(session_info(&pool, &[2u8; 32], &token).await, None);
     }

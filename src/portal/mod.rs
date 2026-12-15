@@ -421,7 +421,7 @@ async fn authorize_guest(
         state.metrics.portal_auth_failed();
         warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
         let exhausted: Option<i64> = sqlx::query_scalar(
-            "SELECT 1 FROM vouchers WHERE code_hash = ? AND used_count >= max_devices",
+            "SELECT COUNT(*) FROM vouchers WHERE code_hash = ? AND used_count >= max_devices",
         )
         .bind(&v_hash)
         .fetch_optional(&state.pool)

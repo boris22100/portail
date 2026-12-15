@@ -6,6 +6,9 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 ## [Unreleased]
 
 ### Sécurité
+- **Comptes admin multiples avec rôles et 2FA TOTP** : création/suppression de comptes (rôles `admin` et `observateur` — l'observateur est en lecture seule), activation de la double authentification TOTP (RFC 6238, QR code otpauth://) depuis `/users`, secret chiffré AES-256-GCM en base. Un mot de passe passe obligatoire au premier démarrage (bootstrap).
+- **Rotation des sessions admin** : tout changement de mot de passe, activation/désactivation TOTP ou suppression de compte révoque immédiatement toutes les sessions de l'utilisateur concerné.
+- **Syslog RFC 5424 avec TCP et TLS** : `SYSLOG_PROTO` (`udp`/`tcp`), `SYSLOG_FORMAT` (`rfc3164`/`rfc5424`), `SYSLOG_TLS` (rustls, encadrement octet-counting RFC 6587). Tous les événements d'audit sont transférés.
 - **Rétention du journal d'audit** : purge automatique des événements au-delà de `AUDIT_RETENTION_DAYS` (365 jours par défaut) — les IP et acteurs audités ne sont plus conservés indéfiniment.
 - **Secrets UniFi chiffrés au repos** : `UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS` sont chiffrés en base (AES-256-GCM, clé maître) au premier démarrage, puis lus déchiffrés depuis la base ; les fonctions de chiffrement ne sont plus du code mort.
 - **Supply chain CI** : actions GitHub épinglées par SHA, `cargo audit` (dépendances vulnérables), SBOM CycloneDX, signature keyless cosign de l'image publiée, `cargo test --locked` strict (suppression du fallback).
@@ -15,6 +18,13 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 - **Lockfile nettoyé** : suppression de l'entrée orpheline `rsa 0.9.10` visée par **RUSTSEC-2023-0071** (Marvin Attack) — aucune dépendance réelle.
 
 ### Ajouté
+- **Option PostgreSQL** : `DB_BACKEND=postgres` + `DATABASE_URL` (migrations dédiées `migrations/postgres/`, pool `AnyPool`), SQLite reste le défaut. Lève la limite mono-instance (sessions, rate limiting et file d'attente partagés entre réplicas). Smoke CI sur PostgreSQL 16.
+- **Mode dégradé UniFi avec file de reprise** : si le contrôleur est injoignable, les autorisations sont mises en file (`pending_authorizations`) et rejouées automatiquement toutes les 30 s ; le portail affiche un message dégradé, l'état du contrôleur est visible dans l'admin et sur `/healthz`.
+- **Webhooks d'alerte** (`WEBHOOK_URL`/`WEBHOOK_TOKEN`) : erreur driver, voucher épuisé (throttle 5 min), rafale d'échecs de connexion admin.
+- **Endpoint `GET :8081/healthz`** : statut global (`ok`/`degraded`/`error`), base de données, état du contrôleur UniFi et profondeur de la file d'attente ; 503 si la base est injoignable.
+- **`SECURITY.md`** : politique de divulgation responsable (contact, délais, coordination).
+- **Exercice de restauration automatisé** (`scripts/restore-drill.sh`, job CI) : sauvegarde → perte → restauration → vérification `/healthz` + connexion admin.
+- **Page de connexion client bilingue** : `PORTAL_LANGS=fr,en` active le sélecteur de langue sur le portail invité (fr défaut, `?lang=` prioritaire puis `Accept-Language`) ; l'administration reste 100 % française.
 - **Persistance des sessions admin et du rate limiting en base** (migration `0003_admin_sessions_rate_limit`) : les sessions d'administration (jeton hashé avec pepper de la clé maître, CSRF, TTL 8 h glissant) et les compteurs de limitation (fenêtre fixe 60 s, incrément atomique `INSERT … ON CONFLICT … RETURNING`) survivent aux redémarrages. Purge automatique des sessions et fenêtres expirées par la tâche de fond existante.
 - **Pagination des listes admin** : `/vouchers`, `/sessions` et `/audit` affichent 50 entrées par page (paramètre `?page=N`) avec comptage total et liens précédent/suivant, en lieu et place des anciens plafonds durs à 100 entrées.
 - **Métriques Prometheus** (`GET :8081/metrics` : authentifications ok/échec/rate-limit, connexions admin, sessions actives) et endpoint `GET :8081/version`.

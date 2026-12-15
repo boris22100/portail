@@ -1,5 +1,5 @@
 use crate::db::now_ts;
-use sqlx::SqlitePool;
+use crate::db::DbPool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -229,7 +229,7 @@ async fn write_framed(mut stream: impl tokio::io::AsyncWrite + Unpin, msg: &str)
 }
 
 pub async fn log_event(
-    pool: &SqlitePool,
+    pool: &DbPool,
     syslog: Option<&SyslogConfig>,
     actor: &str,
     action: &str,
