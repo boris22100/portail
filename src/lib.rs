@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod drivers;
+pub mod i18n;
 pub mod metrics;
 pub mod notify;
 pub mod portal;

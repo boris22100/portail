@@ -104,6 +104,46 @@ fn theme_css(theme: &str, primary_color: &str) -> String {
     }
 }
 
+fn urlencode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+struct PageLang {
+    strings: &'static crate::i18n::PortalStrings,
+    enabled: Vec<&'static str>,
+}
+
+impl PageLang {
+    fn resolve(headers: &HeaderMap, q_lang: Option<&str>) -> Self {
+        let enabled = crate::i18n::enabled_langs();
+        let strings = resolved_strings(&enabled, headers, q_lang);
+        Self { strings, enabled }
+    }
+}
+
+fn lang_query_string(mac: &str, ap: &str, url: &str) -> String {
+    let mut qs = Vec::new();
+    if !mac.is_empty() {
+        qs.push(format!("id={}", urlencode(mac)));
+    }
+    if !ap.is_empty() {
+        qs.push(format!("ap={}", urlencode(ap)));
+    }
+    if !url.is_empty() {
+        qs.push(format!("url={}", urlencode(url)));
+    }
+    qs.join("&")
+}
+
 async fn render_page(
     state: &AppState,
     site: &str,
@@ -111,7 +151,34 @@ async fn render_page(
     ap: &str,
     url: &str,
     error_msg: Option<&str>,
+    lang: &PageLang,
 ) -> Html<String> {
+    let strings = lang.strings;
+    let base_qs = lang_query_string(mac, ap, url);
+    let switcher = if lang.enabled.len() > 1 {
+        let links = lang
+            .enabled
+            .iter()
+            .map(|l| {
+                let qs = if base_qs.is_empty() {
+                    format!("lang={l}")
+                } else {
+                    format!("{base_qs}&lang={l}")
+                };
+                format!(
+                    "<a href=\"/guest/s/{site}?{qs}\" hreflang=\"{l}\">{l}</a>",
+                    site = escape_html(site)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        format!(
+            "<p class=\"langs\"><span>{}</span> {}</p>",
+            strings.lang_switcher, links
+        )
+    } else {
+        String::new()
+    };
     let title = escape_html(
         &get_setting(&state.pool, "portal_title")
             .await
@@ -148,7 +215,7 @@ async fn render_page(
 
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -168,6 +235,8 @@ async fn render_page(
   button{{width:100%;padding:.85rem;border:0;border-radius:8px;background:var(--btn);color:var(--btn-text);font-size:1rem;font-weight:600;cursor:pointer}}
   .err{{background:var(--err-bg);color:var(--err-text);padding:.75rem;border-radius:8px;margin-bottom:1rem;font-size:.9rem}}
   footer{{margin-top:1.5rem;font-size:.8rem;color:var(--muted)}}
+  .langs{{margin-top:1rem;font-size:.85rem;color:var(--muted)}}
+  .langs a{{color:var(--btn);text-decoration:none;font-weight:600}}
 </style>
 </head>
 <body>
@@ -179,35 +248,58 @@ async fn render_page(
       <input type="hidden" name="client_mac" value="{mac}">
       <input type="hidden" name="ap_mac" value="{ap}">
       <input type="hidden" name="redirect_url" value="{url}">
-      <label class="field-label" for="code">Mot de passe ou Code Bon (Voucher)</label>
+      <label class="field-label" for="code">{label_code}</label>
       <input id="code" type="text" name="code" required autocomplete="off">
       <label class="rgpd" for="consent">
         <input id="consent" type="checkbox" name="consent" value="on" required>
         <span>{rgpd}</span>
       </label>
-      <button type="submit">Se connecter</button>
+      <button type="submit">{submit}</button>
     </form>
+    {switcher}
   </main>
-  <footer>Propulsé par BoWiz Portail</footer>
+  <footer>{footer}</footer>
 </body>
 </html>"#,
         site = escape_html(site),
         mac = escape_html(mac),
         ap = escape_html(ap),
         url = escape_html(url),
+        html_lang = strings.html_lang,
+        label_code = strings.label_code,
+        submit = strings.submit,
+        footer = strings.footer,
+        switcher = switcher,
     );
     Html(html)
+}
+
+#[derive(Deserialize)]
+pub struct LangQuery {
+    pub lang: Option<String>,
+}
+
+fn resolved_strings(
+    enabled: &[&'static str],
+    headers: &HeaderMap,
+    q_lang: Option<&str>,
+) -> &'static crate::i18n::PortalStrings {
+    let accept = headers.get("accept-language").and_then(|v| v.to_str().ok());
+    crate::i18n::catalog(crate::i18n::resolve(enabled, q_lang, accept))
 }
 
 async fn show_portal(
     State(state): State<Arc<AppState>>,
     Path(site): Path<String>,
     Query(q): Query<PortalQuery>,
+    Query(lq): Query<LangQuery>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
+    let lang = PageLang::resolve(&headers, lq.lang.as_deref());
     let mac = q.id.unwrap_or_else(|| "00:00:00:00:00:00".into());
     let ap = q.ap.unwrap_or_default();
     let url = q.url.unwrap_or_default();
-    render_page(&state, &site, &mac, &ap, &url, None).await
+    render_page(&state, &site, &mac, &ap, &url, None, &lang).await
 }
 
 async fn authorize_guest(
@@ -218,6 +310,8 @@ async fn authorize_guest(
     Form(form): Form<AuthForm>,
 ) -> Response {
     let ip = client_ip(&headers, addr);
+    let lang = PageLang::resolve(&headers, None);
+    let strings = lang.strings;
     if !crate::db::check_rate_limit(
         &state.pool,
         "portal-auth",
@@ -231,7 +325,12 @@ async fn authorize_guest(
         warn!(ip = %ip, "Trop de tentatives d'authentification, requête rejetée");
         return (
             StatusCode::TOO_MANY_REQUESTS,
-            Html("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Trop de tentatives</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>Trop de tentatives</h1><p>Réessayez dans une minute.</p></main></body></html>"),
+            Html(format!(
+                "<!DOCTYPE html><html lang='{lang}'><head><meta charset='utf-8'><title>{title}</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>{title}</h1><p>{text}</p></main></body></html>",
+                lang = strings.html_lang,
+                title = strings.err_rate_limited_title,
+                text = strings.err_rate_limited_text,
+            )),
         )
             .into_response();
     }
@@ -246,7 +345,8 @@ async fn authorize_guest(
             &form.client_mac,
             &ap,
             &redir,
-            Some("Vous devez accepter les conditions RGPD."),
+            Some(strings.err_consent),
+            &lang,
         )
         .await
         .into_response();
@@ -258,7 +358,8 @@ async fn authorize_guest(
             &form.client_mac,
             &ap,
             &redir,
-            Some("Adresse MAC client invalide."),
+            Some(strings.err_bad_mac),
+            &lang,
         )
         .await
         .into_response();
@@ -343,7 +444,8 @@ async fn authorize_guest(
             &form.client_mac,
             &ap,
             &redir,
-            Some("Code ou mot de passe invalide."),
+            Some(strings.err_bad_code),
+            &lang,
         )
         .await
         .into_response();
@@ -377,7 +479,8 @@ async fn authorize_guest(
                 &form.client_mac,
                 &ap,
                 &redir,
-                Some("Le contrôleur Wi-Fi est momentanément indisponible : votre connexion est enregistrée et sera activée automatiquement dès son retour."),
+                Some(strings.err_degraded),
+                &lang,
             )
             .await
             .into_response();
@@ -417,7 +520,13 @@ async fn authorize_guest(
         if !redir.is_empty() {
             warn!(redirect = %redir, "Redirection ignorée : hôte absent de ALLOWED_REDIRECT_HOSTS");
         }
-        Html("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Connecté</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>Connecté !</h1><p>Vous avez maintenant accès à Internet.</p></main></body></html>").into_response()
+        Html(format!(
+            "<!DOCTYPE html><html lang='{lang}'><head><meta charset='utf-8'><title>{title}</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>{title}</h1><p>{text}</p></main></body></html>",
+            lang = strings.html_lang,
+            title = strings.connected_title,
+            text = strings.connected_text,
+        ))
+        .into_response()
     }
 }
 

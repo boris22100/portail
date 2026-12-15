@@ -307,7 +307,7 @@ async fn portal_rejects_missing_consent_and_bad_mac() {
         .await
         .unwrap();
     let page = body_text(resp.into_body()).await;
-    assert!(page.contains("conditions RGPD"));
+    assert!(page.contains("mention de confidentialité"));
 
     let resp = app
         .portal
