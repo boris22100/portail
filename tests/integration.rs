@@ -453,7 +453,7 @@ async fn password_change_revokes_sessions() {
             "/users/password",
             Some(&cookie),
             &format!(
-                "_csrf={csrf}&current_password=mot-de-passe-de-test-solide&new_password=nouveau-mot-de-passe-456"
+                "_csrf={csrf}&current_password=mot-de-passe-de-test-solide&new_password=nouvelle-passephrase-tout-aussi-solide"
             ),
         ))
         .await
