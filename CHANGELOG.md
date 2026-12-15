@@ -5,7 +5,31 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 
 ## [Unreleased]
 
+### Sécurité
+- **Rétention du journal d'audit** : purge automatique des événements au-delà de `AUDIT_RETENTION_DAYS` (365 jours par défaut) — les IP et acteurs audités ne sont plus conservés indéfiniment.
+- **Secrets UniFi chiffrés au repos** : `UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS` sont chiffrés en base (AES-256-GCM, clé maître) au premier démarrage, puis lus déchiffrés depuis la base ; les fonctions de chiffrement ne sont plus du code mort.
+- **Supply chain CI** : actions GitHub épinglées par SHA, `cargo audit` (dépendances vulnérables), SBOM CycloneDX, signature keyless cosign de l'image publiée, `cargo test --locked` strict (suppression du fallback).
+
+### Sécurité (dépendances)
+- **sqlx 0.8 → 0.9.1** : corrige **RUSTSEC-2026-0459 / CVE-2026-119375** (`libsqlite3-sys` embarquait SQLite < 3.54.0, exposition mémoire via WAL forgé) — `libsqlite3-sys` 0.40.0 embarque SQLite corrigé.
+- **Lockfile nettoyé** : suppression de l'entrée orpheline `rsa 0.9.10` visée par **RUSTSEC-2023-0071** (Marvin Attack) — aucune dépendance réelle.
+
 ### Ajouté
+- **Persistance des sessions admin et du rate limiting en base** (migration `0003_admin_sessions_rate_limit`) : les sessions d'administration (jeton hashé avec pepper de la clé maître, CSRF, TTL 8 h glissant) et les compteurs de limitation (fenêtre fixe 60 s, incrément atomique `INSERT … ON CONFLICT … RETURNING`) survivent aux redémarrages. Purge automatique des sessions et fenêtres expirées par la tâche de fond existante.
+- **Pagination des listes admin** : `/vouchers`, `/sessions` et `/audit` affichent 50 entrées par page (paramètre `?page=N`) avec comptage total et liens précédent/suivant, en lieu et place des anciens plafonds durs à 100 entrées.
+- **Métriques Prometheus** (`GET :8081/metrics` : authentifications ok/échec/rate-limit, connexions admin, sessions actives) et endpoint `GET :8081/version`.
+- **Tests d'intégration HTTP** : flux complet login → CSRF → création de voucher → autorisation portail, refus sans session, CSRF invalide, consentement et MAC invalides (6 tests).
+- **Accessibilité admin audité en CI** : pa11y WCAG 2.1 AA sur `/login`, `/`, `/vouchers`, `/sessions`, `/privacy`, `/audit` avec session authentifiée.
+- **Validation du contraste WCAG** de la couleur principale personnalisée (refus < 4.5:1 avec le texte blanc des boutons).
+- **Confirmations interstitielles** pour les actions destructives (suppression de voucher, révocation de session, effacement RGPD).
+- Pages d'erreur HTML structurées (`lang`, `role=alert`) pour 400/401/403/404/429 de l'admin.
+- Documentation : `docs/OPERATIONS.md` (sauvegarde/restauration, rotation de la clé maître, syslog, limites) et `docs/ARCHITECTURE.md`.
+- `cargo fmt --check` et `cargo clippy -D warnings` dans la CI.
+- Refactoring en lib + bin : ouvre la crate aux tests d'intégration externes.
+
+### Modifié
+- Erreurs d'écriture en base désormais journalisées (fin des `let _ =` silencieux sur les persistance critiques).
+- Captions de tableaux, hints de format (`aria-describedby`) sur les champs MAC et date d'expiration.
 - **Journal d'audit** : table `audit_log`, page `/audit` (100 derniers événements) et journalisation des actions d'administration (connexions réussies/échouées, création/suppression de vouchers, révocation de session, effacement RGPD, changement de réglages). Export optionnel vers un serveur **syslog UDP** via `SYSLOG_HOST` (RFC 3164).
 - **Liste des vouchers** (`/vouchers`) : statut (actif / épuisé / expiré), suppression, et **date d'expiration** désormais paramétrable à la création (champ `datetime-local`).
 - **Liste des sessions actives** (`/sessions`) avec **révocation immédiate** : suppression de la session en base et `unauthorize-guest` côté contrôleur UniFi (nouvelle colonne `sessions.site`).

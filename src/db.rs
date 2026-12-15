@@ -79,8 +79,45 @@ pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> Result<()
     Ok(())
 }
 
+pub async fn set_setting_encrypted(
+    pool: &SqlitePool,
+    key: &str,
+    value: &str,
+    master_key: &[u8; 32],
+) -> Result<()> {
+    let encrypted = crate::crypto::encrypt_secret(value, master_key)?;
+    sqlx::query(
+        "INSERT INTO settings (key, value, is_encrypted) VALUES (?, ?, 1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_encrypted = 1",
+    )
+    .bind(key)
+    .bind(&encrypted)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_setting_decrypted(
+    pool: &SqlitePool,
+    key: &str,
+    master_key: &[u8; 32],
+) -> Option<String> {
+    let (value, is_encrypted): (String, i64) =
+        sqlx::query_as("SELECT value, is_encrypted FROM settings WHERE key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()?;
+    if is_encrypted == 1 {
+        crate::crypto::decrypt_secret(&value, master_key).ok()
+    } else {
+        Some(value)
+    }
+}
+
 /// Tâche de fond RGPD : purge automatique des sessions expirées
-pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64) {
+pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64, audit_retention_sec: i64) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(300));
         loop {
@@ -92,13 +129,94 @@ pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64) {
                 .await
             {
                 Ok(res) if res.rows_affected() > 0 => {
-                    info!(purged = res.rows_affected(), "Purge RGPD des sessions expirées effectuée");
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge RGPD des sessions expirées effectuée"
+                    );
                 }
                 Err(e) => error!(error = %e, "Échec de la purge RGPD"),
                 _ => {}
             }
+            let audit_cutoff = now_ts() - audit_retention_sec;
+            match sqlx::query("DELETE FROM audit_log WHERE ts < ?")
+                .bind(audit_cutoff)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge du journal d'audit effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge du journal d'audit"),
+                _ => {}
+            }
+            match sqlx::query("DELETE FROM admin_sessions WHERE last_seen < ?")
+                .bind(now_ts() - 86400)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des sessions admin expirées effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge des sessions admin"),
+                _ => {}
+            }
+            match sqlx::query("DELETE FROM rate_limit WHERE window_start < ?")
+                .bind(now_ts() / RATE_LIMIT_WINDOW_SEC - 2)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des fenêtres de rate limiting effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge du rate limiting"),
+                _ => {}
+            }
         }
     });
+}
+
+/// Fenêtre (en secondes) des compteurs de rate limiting stockés en base
+pub const RATE_LIMIT_WINDOW_SEC: i64 = 60;
+
+/// Vérification du rate limiting en base, fenêtre fixe de `window_sec` secondes.
+/// Retourne false si la limite `max` est dépassée pour (namespace, identity).
+/// Échoue ouvert en cas d'erreur de base de données.
+pub async fn check_rate_limit(
+    pool: &SqlitePool,
+    namespace: &str,
+    identity: &str,
+    max: u32,
+    window_sec: i64,
+) -> bool {
+    let now = now_ts();
+    let window_start = now.div_euclid(window_sec);
+    let key = format!("{namespace}:{identity}");
+    let count: Option<i64> = sqlx::query_scalar(
+        "INSERT INTO rate_limit (key, window_start, count) VALUES (?, ?, 1)
+         ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+         RETURNING count",
+    )
+    .bind(&key)
+    .bind(window_start)
+    .fetch_one(pool)
+    .await
+    .ok();
+    match count {
+        Some(c) => c <= max as i64,
+        None => {
+            error!(key = %key, "Rate limiting indisponible : échec ouvert");
+            true
+        }
+    }
 }
 
 #[cfg(test)]
@@ -108,8 +226,14 @@ mod tests {
     #[test]
     fn test_parse_datetime_local_epoch() {
         assert_eq!(parse_datetime_local("1970-01-01T00:00"), Some(0));
-        assert_eq!(parse_datetime_local("2000-03-01T00:00"), Some(11017 * 86400));
-        assert_eq!(parse_datetime_local("2026-12-15T12:30"), Some(days_from_civil(2026, 12, 15) * 86400 + 12 * 3600 + 30 * 60));
+        assert_eq!(
+            parse_datetime_local("2000-03-01T00:00"),
+            Some(11017 * 86400)
+        );
+        assert_eq!(
+            parse_datetime_local("2026-12-15T12:30"),
+            Some(days_from_civil(2026, 12, 15) * 86400 + 12 * 3600 + 30 * 60)
+        );
     }
 
     #[test]
@@ -118,5 +242,17 @@ mod tests {
         assert_eq!(parse_datetime_local("2026-12-15"), None);
         assert_eq!(parse_datetime_local("abc"), None);
         assert_eq!(parse_datetime_local("2026-12-15T25:00"), None);
+    }
+
+    #[tokio::test]
+    async fn test_check_rate_limit_blocks_after_max() {
+        let pool = SqlitePool::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        for _ in 0..3 {
+            assert!(check_rate_limit(&pool, "test", "1.2.3.4", 3, 60).await);
+        }
+        assert!(!check_rate_limit(&pool, "test", "1.2.3.4", 3, 60).await);
+        assert!(check_rate_limit(&pool, "test", "5.6.7.8", 3, 60).await);
+        assert!(check_rate_limit(&pool, "autre-namespace", "1.2.3.4", 3, 60).await);
     }
 }

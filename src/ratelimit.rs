@@ -1,10 +1,5 @@
 use axum::http::HeaderMap;
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
-
-const MAX_TRACKED_KEYS: usize = 100_000;
 
 pub fn client_ip(headers: &HeaderMap, connect_info: SocketAddr) -> String {
     headers
@@ -17,48 +12,25 @@ pub fn client_ip(headers: &HeaderMap, connect_info: SocketAddr) -> String {
         .unwrap_or_else(|| connect_info.ip().to_string())
 }
 
-pub struct RateLimiter {
-    window: Duration,
-    max_attempts: u32,
-    hits: Mutex<HashMap<String, Vec<Instant>>>,
-}
-
-impl RateLimiter {
-    pub fn new(max_attempts: u32, window: Duration) -> Self {
-        Self {
-            window,
-            max_attempts,
-            hits: Mutex::new(HashMap::new()),
-        }
-    }
-
-    pub fn check(&self, key: &str) -> bool {
-        let now = Instant::now();
-        let mut hits = self.hits.lock().unwrap_or_else(|e| e.into_inner());
-        if hits.len() > MAX_TRACKED_KEYS {
-            hits.retain(|_, times| times.iter().any(|t| now.duration_since(*t) < self.window));
-        }
-        let entry = hits.entry(key.to_string()).or_default();
-        entry.retain(|t| now.duration_since(*t) < self.window);
-        if entry.len() >= self.max_attempts as usize {
-            return false;
-        }
-        entry.push(now);
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_rate_limit_blocks_after_max() {
-        let limiter = RateLimiter::new(3, Duration::from_secs(60));
-        assert!(limiter.check("ip1"));
-        assert!(limiter.check("ip1"));
-        assert!(limiter.check("ip1"));
-        assert!(!limiter.check("ip1"));
-        assert!(limiter.check("ip2"));
+    fn test_client_ip_xff_preferred() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-forwarded-for"),
+            axum::http::HeaderValue::from_static("1.2.3.4, 5.6.7.8"),
+        );
+        let addr: SocketAddr = "9.9.9.9:80".parse().unwrap();
+        assert_eq!(client_ip(&headers, addr), "1.2.3.4");
+    }
+
+    #[test]
+    fn test_client_ip_fallback_connect_info() {
+        let headers = HeaderMap::new();
+        let addr: SocketAddr = "9.9.9.9:80".parse().unwrap();
+        assert_eq!(client_ip(&headers, addr), "9.9.9.9");
     }
 }

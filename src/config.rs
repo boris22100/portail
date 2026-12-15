@@ -15,6 +15,7 @@ pub struct AppConfig {
     pub unifi_is_os: bool,
     pub unifi_insecure_tls: bool,
     pub gdpr_retention_extra_sec: i64,
+    pub audit_retention_sec: i64,
     pub allowed_redirect_hosts: Vec<String>,
     pub syslog_host: Option<String>,
 }
@@ -25,11 +26,18 @@ impl AppConfig {
         let key_hex = fs::read_to_string(&key_file)
             .with_context(|| format!("Impossible de lire la clé maître: {key_file}"))?;
         let key_bytes = hex::decode(key_hex.trim()).context("Clé maître hex invalide")?;
-        let master_key: [u8; 32] = key_bytes
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("La clé maître doit faire exactement 32 octets (64 chars hex)"))?;
+        let master_key: [u8; 32] = key_bytes.try_into().map_err(|_| {
+            anyhow::anyhow!("La clé maître doit faire exactement 32 octets (64 chars hex)")
+        })?;
 
-        const WEAK_DEFAULTS: &[&str] = &["ChangeMeStrongPass!", "ChangeMeSuperSecret!", "ChangeMeSuperSecret2026!", "admin", "password", "12345678"];
+        const WEAK_DEFAULTS: &[&str] = &[
+            "ChangeMeStrongPass!",
+            "ChangeMeSuperSecret!",
+            "ChangeMeSuperSecret2026!",
+            "admin",
+            "password",
+            "12345678",
+        ];
         let admin_user = env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into());
         let admin_password = env::var("ADMIN_PASSWORD")
             .context("ADMIN_PASSWORD doit être défini explicitement : aucune valeur par défaut n'est acceptée en production")?;
@@ -50,18 +58,32 @@ impl AppConfig {
             unifi_url: env::var("UNIFI_URL").ok().filter(|s| !s.is_empty()),
             unifi_user: env::var("UNIFI_USER").ok().filter(|s| !s.is_empty()),
             unifi_pass: env::var("UNIFI_PASS").ok().filter(|s| !s.is_empty()),
-            unifi_is_os: env::var("UNIFI_IS_OS").map(|v| v == "true" || v == "1").unwrap_or(true),
-            unifi_insecure_tls: env::var("UNIFI_INSECURE_TLS").map(|v| v == "true" || v == "1").unwrap_or(false),
+            unifi_is_os: env::var("UNIFI_IS_OS")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(true),
+            unifi_insecure_tls: env::var("UNIFI_INSECURE_TLS")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
             gdpr_retention_extra_sec: env::var("GDPR_RETENTION_EXTRA_SEC")
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
+            audit_retention_sec: env::var("AUDIT_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(365)
+                .max(1)
+                * 86400,
             allowed_redirect_hosts: env::var("ALLOWED_REDIRECT_HOSTS")
                 .unwrap_or_default()
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| s.trim_start_matches("http://").trim_start_matches("https://").to_ascii_lowercase())
+                .map(|s| {
+                    s.trim_start_matches("http://")
+                        .trim_start_matches("https://")
+                        .to_ascii_lowercase()
+                })
                 .collect(),
             syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
         })

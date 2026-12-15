@@ -1,8 +1,8 @@
 use crate::{
     audit::log_event,
     crypto::{
-        constant_time_eq, escape_html, generate_session_token, generate_voucher_code, hash_password,
-        hash_voucher,
+        constant_time_eq, contrast_ratio_vs_white, escape_html, generate_session_token,
+        generate_voucher_code, hash_password, hash_token, hash_voucher,
     },
     db::{get_setting, now_ts, parse_datetime_local, set_setting},
     ratelimit::client_ip,
@@ -16,51 +16,73 @@ use axum::{
     Router,
 };
 use serde::Deserialize;
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tracing::warn;
+use tracing::{error, warn};
 
-const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
+const SESSION_TTL_SEC: i64 = 8 * 3600;
 
-struct SessionData {
-    last_seen: Instant,
-    csrf: String,
+/// Crée une session admin persistée en base : (token, csrf).
+/// Le jeton est stocké hashé avec la clé maître (pepper) : une fuite de la
+/// base ne permet pas de rejouer les cookies de session.
+pub async fn create_session(
+    pool: &sqlx::SqlitePool,
+    master_key: &[u8; 32],
+) -> Result<(String, String), sqlx::Error> {
+    let token = generate_session_token();
+    let csrf = generate_session_token();
+    let now = now_ts();
+    sqlx::query(
+        "INSERT INTO admin_sessions (token_hash, csrf, created_at, last_seen)
+         VALUES (?, ?, ?, ?)",
+    )
+    .bind(hash_token(&token, master_key))
+    .bind(&csrf)
+    .bind(now)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok((token, csrf))
 }
 
-#[derive(Default)]
-pub struct SessionStore {
-    sessions: Mutex<std::collections::HashMap<String, SessionData>>,
+/// Retourne le jeton CSRF de la session si elle est valide (TTL 8 h glissant),
+/// rafraîchit `last_seen` et purge opportunément les sessions expirées.
+pub async fn session_csrf(
+    pool: &sqlx::SqlitePool,
+    master_key: &[u8; 32],
+    token: &str,
+) -> Option<String> {
+    let token_hash = hash_token(token, master_key);
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT csrf, last_seen FROM admin_sessions WHERE token_hash = ?")
+            .bind(&token_hash)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let (csrf, last_seen) = row?;
+    if now_ts() - last_seen > SESSION_TTL_SEC {
+        let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
+            .bind(&token_hash)
+            .execute(pool)
+            .await;
+        return None;
+    }
+    let _ = sqlx::query("UPDATE admin_sessions SET last_seen = ? WHERE token_hash = ?")
+        .bind(now_ts())
+        .bind(&token_hash)
+        .execute(pool)
+        .await;
+    Some(csrf)
 }
 
-impl SessionStore {
-    pub fn create(&self) -> (String, String) {
-        let token = generate_session_token();
-        let csrf = generate_session_token();
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(token.clone(), SessionData { last_seen: Instant::now(), csrf: csrf.clone() });
-        (token, csrf)
-    }
-
-    pub fn csrf_of(&self, token: &str) -> Option<String> {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let data = sessions.get_mut(token)?;
-        if data.last_seen.elapsed() > SESSION_TTL {
-            sessions.remove(token);
-            return None;
-        }
-        data.last_seen = Instant::now();
-        Some(data.csrf.clone())
-    }
-
-    pub fn remove(&self, token: &str) {
-        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(token);
-    }
+/// Supprime la session admin correspondant au jeton.
+pub async fn remove_session(pool: &sqlx::SqlitePool, master_key: &[u8; 32], token: &str) {
+    let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
+        .bind(hash_token(token, master_key))
+        .execute(pool)
+        .await;
 }
 
 #[derive(Deserialize)]
@@ -96,6 +118,21 @@ pub struct RevokeSessionForm {
 }
 
 #[derive(Deserialize)]
+pub struct DeleteVoucherQuery {
+    pub code_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct RevokeSessionQuery {
+    pub id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteMacQuery {
+    pub mac: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct LoginForm {
     pub username: String,
     pub password: String,
@@ -119,6 +156,38 @@ pub struct PrivacyQuery {
     pub format: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct PageQuery {
+    pub page: Option<u32>,
+}
+
+pub const PAGE_SIZE: i64 = 50;
+
+fn page_offset(page: u32) -> i64 {
+    (page.max(1) as i64 - 1) * PAGE_SIZE
+}
+
+/// Barre de navigation de pagination (liens rel prev/next, sans JavaScript)
+fn pager_html(base: &str, page: u32, has_more: bool) -> String {
+    let prev = if page > 1 {
+        format!(
+            "<a href=\"{base}?page={}\" rel=\"prev\">← Page précédente</a>",
+            page - 1
+        )
+    } else {
+        String::new()
+    };
+    let next = if has_more {
+        format!(
+            "<a href=\"{base}?page={}\" rel=\"next\">Page suivante →</a>",
+            page + 1
+        )
+    } else {
+        String::new()
+    };
+    format!("<p>{prev} {next}</p>")
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard))
@@ -127,12 +196,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/settings", post(save_settings))
         .route("/vouchers", get(vouchers_page))
         .route("/vouchers", post(create_voucher))
-        .route("/vouchers/delete", post(delete_voucher))
+        .route("/vouchers/delete", get(confirm_delete_voucher).post(delete_voucher))
         .route("/sessions", get(sessions_page))
-        .route("/sessions/revoke", post(revoke_session))
+        .route("/sessions/revoke", get(confirm_revoke_session).post(revoke_session))
         .route("/privacy", get(privacy_page))
-        .route("/privacy/delete", post(delete_guest_data))
+        .route("/privacy/delete", get(confirm_delete_guest_data).post(delete_guest_data))
         .route("/audit", get(audit_page))
+        .route("/metrics", get(metrics_endpoint))
+        .route("/version", get(version_endpoint))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
@@ -157,36 +228,112 @@ fn get_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 }
 
 fn is_https(headers: &HeaderMap) -> bool {
-    headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) == Some("https")
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        == Some("https")
 }
 
 fn session_cookie(token: &str, secure: bool) -> HeaderValue {
     let secure_flag = if secure { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("admin_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800{secure_flag}"))
-        .expect("cookie header valide")
+    HeaderValue::from_str(&format!(
+        "admin_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800{secure_flag}"
+    ))
+    .expect("cookie header valide")
 }
 
 fn expired_cookie(name: &str) -> HeaderValue {
-    HeaderValue::from_str(&format!("{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")).expect("cookie header valide")
+    HeaderValue::from_str(&format!(
+        "{name}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    ))
+    .expect("cookie header valide")
 }
 
 fn login_csrf_cookie(token: &str, secure: bool) -> HeaderValue {
     let secure_flag = if secure { "; Secure" } else { "" };
-    HeaderValue::from_str(&format!("login_csrf={token}; Path=/login; HttpOnly; SameSite=Strict{secure_flag}"))
-        .expect("cookie header valide")
+    HeaderValue::from_str(&format!(
+        "login_csrf={token}; Path=/login; HttpOnly; SameSite=Strict{secure_flag}"
+    ))
+    .expect("cookie header valide")
 }
 
 fn redirect_login() -> Response {
     Redirect::to("/login").into_response()
 }
 
+fn html_error(status: StatusCode, title: &str, message: &str) -> Response {
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    <h1>{title}</h1>
+    <div class="err" role="alert">{message}</div>
+    <p><a href="/">Retour au tableau de bord</a> ou <a href="/login">se reconnecter</a>.</p>
+  </main>
+</body>
+</html>"#
+    );
+    (status, Html(html)).into_response()
+}
+
+fn confirm_page(
+    action: &str,
+    title: &str,
+    warning: &str,
+    csrf: &str,
+    hidden: &[(&str, &str)],
+) -> Response {
+    let hidden_html: String = hidden
+        .iter()
+        .map(|(name, value)| {
+            format!(
+                r#"<input type="hidden" name="{}" value="{}">"#,
+                escape_html(name),
+                escape_html(value)
+            )
+        })
+        .collect();
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>{title}</h1>
+    <section>
+      <div class="err" role="alert">{warning}</div>
+      <form method="post" action="{action}">
+        {hidden_html}
+        <input type="hidden" name="_csrf" value="{csrf}">
+        <button type="submit">Confirmer</button>
+        <a href="/">Annuler</a>
+      </form>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(),
+    );
+    Html(html).into_response()
+}
+
 async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
     let Some(token) = get_cookie(headers, "admin_session") else {
         return Err(redirect_login());
     };
-    state
-        .admin_sessions
-        .csrf_of(&token)
+    session_csrf(&state.pool, &state.config.master_key, &token)
+        .await
         .ok_or_else(redirect_login)
 }
 
@@ -212,10 +359,13 @@ fn nav_html() -> &'static str {
 }
 
 async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if get_cookie(&headers, "admin_session")
-        .map(|t| state.admin_sessions.csrf_of(&t).is_some())
-        .unwrap_or(false)
-    {
+    let authenticated = match get_cookie(&headers, "admin_session") {
+        Some(t) => session_csrf(&state.pool, &state.config.master_key, &t)
+            .await
+            .is_some(),
+        None => false,
+    };
+    if authenticated {
         return Redirect::to("/").into_response();
     }
     let token = generate_session_token();
@@ -257,18 +407,34 @@ async fn login_submit(
     Form(form): Form<LoginForm>,
 ) -> Response {
     let ip = client_ip(&headers, addr);
-    if !state.admin_limiter.check(&ip) {
-        return (
+    if !crate::db::check_rate_limit(
+        &state.pool,
+        "admin-login",
+        &ip,
+        10,
+        crate::db::RATE_LIMIT_WINDOW_SEC,
+    )
+    .await
+    {
+        return html_error(
             StatusCode::TOO_MANY_REQUESTS,
-            "Trop de tentatives de connexion. Réessayez dans une minute.",
-        )
-            .into_response();
+            "Trop de tentatives",
+            "Réessayez dans une minute.",
+        );
     }
     let Some(csrf_cookie) = get_cookie(&headers, "login_csrf") else {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF manquant").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF manquant : rechargez la page et réessayez.",
+        );
     };
     if !constant_time_eq(&csrf_cookie, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     let user_ok = constant_time_eq(&form.username, &state.config.admin_user);
     let pass_ok = constant_time_eq(&form.password, &state.config.admin_password);
@@ -281,15 +447,26 @@ async fn login_submit(
             &format!("ip={ip}"),
         )
         .await;
-        return (
+        state.metrics.admin_login_failed();
+        return html_error(
             StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Basic realm=\"Captive Admin\"")],
-            "Identifiants invalides",
-        )
-            .into_response();
+            "Connexion refusée",
+            "Identifiants invalides.",
+        );
     }
-    let (token, _) = state.admin_sessions.create();
+    let (token, _) = match create_session(&state.pool, &state.config.master_key).await {
+        Ok(t) => t,
+        Err(e) => {
+            error!(error = %e, "Échec de création de session admin");
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erreur interne",
+                "Création de session impossible.",
+            );
+        }
+    };
     let secure = is_https(&headers);
+    state.metrics.admin_login_ok();
     log_event(
         &state.pool,
         state.config.syslog_host.as_deref(),
@@ -314,13 +491,17 @@ async fn logout(
     let Some(token) = get_cookie(&headers, "admin_session") else {
         return redirect_login();
     };
-    let Some(csrf) = state.admin_sessions.csrf_of(&token) else {
+    let Some(csrf) = session_csrf(&state.pool, &state.config.master_key, &token).await else {
         return redirect_login();
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
-    state.admin_sessions.remove(&token);
+    remove_session(&state.pool, &state.config.master_key, &token).await;
     log_event(
         &state.pool,
         state.config.syslog_host.as_deref(),
@@ -341,22 +522,45 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         Err(resp) => return resp,
     };
 
-    let title = escape_html(&get_setting(&state.pool, "portal_title").await.unwrap_or_default());
-    let subtitle = escape_html(&get_setting(&state.pool, "portal_subtitle").await.unwrap_or_default());
-    let theme = get_setting(&state.pool, "portal_theme").await.unwrap_or_else(|| "bowiz".into());
-    let color = escape_html(&get_setting(&state.pool, "primary_color").await.unwrap_or_else(|| "#1d4ed8".into()));
-    let rgpd = escape_html(&get_setting(&state.pool, "rgpd_notice").await.unwrap_or_default());
-    let dur = escape_html(&get_setting(&state.pool, "default_duration_min").await.unwrap_or_else(|| "120".into()));
+    let title = escape_html(
+        &get_setting(&state.pool, "portal_title")
+            .await
+            .unwrap_or_default(),
+    );
+    let subtitle = escape_html(
+        &get_setting(&state.pool, "portal_subtitle")
+            .await
+            .unwrap_or_default(),
+    );
+    let theme = get_setting(&state.pool, "portal_theme")
+        .await
+        .unwrap_or_else(|| "bowiz".into());
+    let color = escape_html(
+        &get_setting(&state.pool, "primary_color")
+            .await
+            .unwrap_or_else(|| "#1d4ed8".into()),
+    );
+    let rgpd = escape_html(
+        &get_setting(&state.pool, "rgpd_notice")
+            .await
+            .unwrap_or_default(),
+    );
+    let dur = escape_html(
+        &get_setting(&state.pool, "default_duration_min")
+            .await
+            .unwrap_or_else(|| "120".into()),
+    );
 
     let sel_light = if theme == "light" { "selected" } else { "" };
     let sel_dark = if theme == "dark" { "selected" } else { "" };
     let sel_bowiz = if theme == "bowiz" { "selected" } else { "" };
 
-    let active_sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
-        .bind(now_ts())
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or(0);
+    let active_sessions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
+            .bind(now_ts())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -381,7 +585,8 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <label for="v_dev">Appareils max</label>
         <input id="v_dev" type="number" name="max_devices" value="1" required>
         <label for="v_exp">Expire le (optionnel)</label>
-        <input id="v_exp" type="datetime-local" name="expires_at">
+        <input id="v_exp" type="datetime-local" name="expires_at" aria-describedby="v_exp_hint">
+        <p id="v_exp_hint">Au-delà de cette date, le bon est refusé même s'il reste des appareils disponibles.</p>
         <button type="submit">Créer un voucher</button>
       </form>
     </section>
@@ -435,7 +640,10 @@ struct SessionRecord {
     expires_at: i64,
 }
 
-async fn fetch_sessions(pool: &sqlx::SqlitePool, mac: &str) -> Result<Vec<SessionRecord>, sqlx::Error> {
+async fn fetch_sessions(
+    pool: &sqlx::SqlitePool,
+    mac: &str,
+) -> Result<Vec<SessionRecord>, sqlx::Error> {
     let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(
         "SELECT client_mac, ap_mac, auth_method, authorized_at, expires_at
          FROM sessions WHERE client_mac = ? ORDER BY authorized_at DESC LIMIT 100",
@@ -445,13 +653,15 @@ async fn fetch_sessions(pool: &sqlx::SqlitePool, mac: &str) -> Result<Vec<Sessio
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(client_mac, ap_mac, auth_method, authorized_at, expires_at)| SessionRecord {
-            client_mac,
-            ap_mac,
-            auth_method,
-            authorized_at,
-            expires_at,
-        })
+        .map(
+            |(client_mac, ap_mac, auth_method, authorized_at, expires_at)| SessionRecord {
+                client_mac,
+                ap_mac,
+                auth_method,
+                authorized_at,
+                expires_at,
+            },
+        )
         .collect())
 }
 
@@ -483,10 +693,9 @@ async fn privacy_page(
     headers: HeaderMap,
     Query(q): Query<PrivacyQuery>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    if let Err(resp) = require_auth(&state, &headers).await {
+        return resp;
+    }
 
     let mac = q.mac.as_deref().filter(|m| !m.is_empty());
     let sessions = match mac {
@@ -501,11 +710,16 @@ async fn privacy_page(
         let safe_mac = mac.replace(['"', '\r', '\n'], "");
         return (
             [
-                (header::CONTENT_TYPE, HeaderValue::from_static("text/csv; charset=utf-8")),
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/csv; charset=utf-8"),
+                ),
                 (
                     header::CONTENT_DISPOSITION,
-                    HeaderValue::from_str(&format!("attachment; filename=\"gdpr-export-{safe_mac}.csv\""))
-                        .unwrap_or(HeaderValue::from_static("attachment")),
+                    HeaderValue::from_str(&format!(
+                        "attachment; filename=\"gdpr-export-{safe_mac}.csv\""
+                    ))
+                    .unwrap_or(HeaderValue::from_static("attachment")),
                 ),
             ],
             sessions_csv(&sessions),
@@ -527,7 +741,9 @@ async fn privacy_page(
         rows_html = "<tr><td colspan=\"4\">Aucune donnée pour cette adresse MAC.</td></tr>".into();
     }
 
-    let mac_display = mac.map(escape_html).unwrap_or_else(|| "Aucune adresse MAC recherchée.".into());
+    let mac_display = mac
+        .map(escape_html)
+        .unwrap_or_else(|| "Aucune adresse MAC recherchée.".into());
     let mac_qs = mac.map(escape_html).unwrap_or_default();
     let count = sessions.len();
 
@@ -535,12 +751,7 @@ async fn privacy_page(
         Some(mac) => {
             let mac_hidden = escape_html(mac);
             format!(
-                r#"<form method="post" action="/privacy/delete">
-        <input type="hidden" name="_csrf" value="{csrf}">
-        <label for="d_mac">Adresse MAC à effacer</label>
-        <input id="d_mac" type="text" name="mac" value="{mac_hidden}" required>
-        <button type="submit">Effacer définitivement les données de cette MAC</button>
-      </form>"#
+                r#"<p><a href="/privacy/delete?mac={mac_hidden}">Effacer définitivement les données de cette MAC</a></p>"#
             )
         }
         None => String::new(),
@@ -564,7 +775,8 @@ async fn privacy_page(
       <h2>Rechercher</h2>
       <form method="get" action="/privacy">
         <label for="q_mac">Adresse MAC</label>
-        <input id="q_mac" type="text" name="mac" placeholder="aa:bb:cc:dd:ee:ff" required>
+        <input id="q_mac" type="text" name="mac" placeholder="aa:bb:cc:dd:ee:ff" required aria-describedby="q_mac_hint">
+        <p id="q_mac_hint">Format : aa:bb:cc:dd:ee:ff</p>
         <button type="submit">Rechercher</button>
       </form>
     </section>
@@ -573,6 +785,7 @@ async fn privacy_page(
       <h2>Résultats</h2>
       <p>Recherche : <strong>{mac_display}</strong> — {count} enregistrement(s).</p>
       <table>
+        <caption>100 dernières sessions de l'adresse MAC recherchée</caption>
         <thead><tr><th scope="col">AP</th><th scope="col">Méthode</th><th scope="col">Autorisé à</th><th scope="col">Expire à</th></tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
@@ -591,17 +804,27 @@ async fn privacy_page(
     Html(html).into_response()
 }
 
-async fn vouchers_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+async fn vouchers_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers).await {
+        return resp;
+    }
+    let page = q.page.unwrap_or(1).max(1);
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vouchers")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
 
     type VoucherRow = (String, String, i64, i64, i64, Option<i64>, i64);
     let rows: Vec<VoucherRow> = sqlx::query_as(
         "SELECT code_hash, code_prefix, duration_minutes, max_devices, used_count, expires_at, created_at
-         FROM vouchers ORDER BY created_at DESC LIMIT 100",
+         FROM vouchers ORDER BY created_at DESC LIMIT ? OFFSET ?",
     )
+    .bind(PAGE_SIZE)
+    .bind(page_offset(page))
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
@@ -618,12 +841,13 @@ async fn vouchers_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         };
         let exp_display = exp.map(|e| e.to_string()).unwrap_or_else(|| "—".into());
         rows_html.push_str(&format!(
-            r#"<tr><td>{prefix}…</td><td>{dur} min</td><td>{used}/{max_dev}</td><td>{exp_display}</td><td>{created}</td><td>{status}</td><td><form method="post" action="/vouchers/delete" style="margin:0"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="code_hash" value="{code_hash}"><button type="submit">Supprimer</button></form></td></tr>"#,
+            r#"<tr><td>{prefix}…</td><td>{dur} min</td><td>{used}/{max_dev}</td><td>{exp_display}</td><td>{created}</td><td>{status}</td><td><a href="/vouchers/delete?code_hash={code_hash}">Supprimer</a></td></tr>"#,
         ));
     }
     if rows_html.is_empty() {
         rows_html = "<tr><td colspan=\"7\">Aucun voucher.</td></tr>".into();
     }
+    let has_more = page_offset(page) + PAGE_SIZE < total;
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -639,14 +863,17 @@ async fn vouchers_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     <h1>Bons d'accès (Vouchers)</h1>
     <section>
       <table>
+        <caption>Page {page} — {total} vouchers au total, du plus récent au plus ancien</caption>
         <thead><tr><th scope="col">Code</th><th scope="col">Durée</th><th scope="col">Utilisation</th><th scope="col">Expire à</th><th scope="col">Créé à</th><th scope="col">Statut</th><th scope="col">Action</th></tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
+      {pager}
     </section>
   </main>
 </body>
 </html>"#,
         nav = nav_html(),
+        pager = pager_html("/vouchers", page, has_more),
     );
     Html(html).into_response()
 }
@@ -661,7 +888,11 @@ async fn delete_voucher(
         Err(resp) => return resp,
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     let res = sqlx::query("DELETE FROM vouchers WHERE code_hash = ?")
         .bind(&form.code_hash)
@@ -680,22 +911,41 @@ async fn delete_voucher(
             .await;
             Redirect::to("/vouchers").into_response()
         }
-        Ok(_) => (StatusCode::NOT_FOUND, "Voucher introuvable").into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Erreur de suppression").into_response(),
+        Ok(_) => html_error(
+            StatusCode::NOT_FOUND,
+            "Introuvable",
+            "Voucher déjà supprimé ou inexistant.",
+        ),
+        Err(_) => html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Erreur serveur",
+            "La suppression a échoué.",
+        ),
     }
 }
 
-async fn sessions_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+async fn sessions_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    if let Err(resp) = require_auth(&state, &headers).await {
+        return resp;
+    }
+    let page = q.page.unwrap_or(1).max(1);
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
+        .bind(now_ts())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
 
     let rows: Vec<(String, String, Option<String>, String, String, i64)> = sqlx::query_as(
         "SELECT id, client_mac, ap_mac, site, auth_method, expires_at
-         FROM sessions WHERE expires_at > ? ORDER BY authorized_at DESC LIMIT 100",
+         FROM sessions WHERE expires_at > ? ORDER BY authorized_at DESC LIMIT ? OFFSET ?",
     )
     .bind(now_ts())
+    .bind(PAGE_SIZE)
+    .bind(page_offset(page))
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
@@ -703,7 +953,7 @@ async fn sessions_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let mut rows_html = String::new();
     for (id, mac, ap, site, method, exp) in &rows {
         rows_html.push_str(&format!(
-            r#"<tr><td>{mac}</td><td>{ap}</td><td>{site}</td><td>{method}</td><td>{exp}</td><td><form method="post" action="/sessions/revoke" style="margin:0"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="id" value="{id}"><button type="submit">Révoquer</button></form></td></tr>"#,
+            r#"<tr><td>{mac}</td><td>{ap}</td><td>{site}</td><td>{method}</td><td>{exp}</td><td><a href="/sessions/revoke?id={id}">Révoquer</a></td></tr>"#,
             mac = escape_html(mac),
             ap = escape_html(&ap.clone().unwrap_or_default()),
             site = escape_html(site),
@@ -713,6 +963,7 @@ async fn sessions_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     if rows_html.is_empty() {
         rows_html = "<tr><td colspan=\"6\">Aucune session active.</td></tr>".into();
     }
+    let has_more = page_offset(page) + PAGE_SIZE < total;
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -728,14 +979,17 @@ async fn sessions_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     <h1>Sessions actives</h1>
     <section>
       <table>
+        <caption>Page {page} — {total} sessions actives au total</caption>
         <thead><tr><th scope="col">Client MAC</th><th scope="col">AP</th><th scope="col">Site</th><th scope="col">Méthode</th><th scope="col">Expire à</th><th scope="col">Action</th></tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
+      {pager}
     </section>
   </main>
 </body>
 </html>"#,
         nav = nav_html(),
+        pager = pager_html("/sessions", page, has_more),
     );
     Html(html).into_response()
 }
@@ -750,7 +1004,11 @@ async fn revoke_session(
         Err(resp) => return resp,
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT client_mac, site FROM sessions WHERE id = ?")
@@ -760,13 +1018,20 @@ async fn revoke_session(
             .unwrap_or(None);
 
     let Some((mac, site)) = row else {
-        return (StatusCode::NOT_FOUND, "Session introuvable").into_response();
+        return html_error(
+            StatusCode::NOT_FOUND,
+            "Introuvable",
+            "Session déjà terminée ou inexistante.",
+        );
     };
 
-    let _ = sqlx::query("DELETE FROM sessions WHERE id = ?")
+    if let Err(e) = sqlx::query("DELETE FROM sessions WHERE id = ?")
         .bind(&form.id)
         .execute(&state.pool)
-        .await;
+        .await
+    {
+        error!(error = %e, "Échec de la suppression de la session en base");
+    }
 
     if let Some(driver) = &state.driver {
         if !site.is_empty() {
@@ -787,14 +1052,25 @@ async fn revoke_session(
     Redirect::to("/sessions").into_response()
 }
 
-async fn audit_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn audit_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
     if let Err(resp) = require_auth(&state, &headers).await {
         return resp;
     }
+    let page = q.page.unwrap_or(1).max(1);
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
 
     let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT ts, actor, action, details FROM audit_log ORDER BY ts DESC, id DESC LIMIT 100",
+        "SELECT ts, actor, action, details FROM audit_log ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
     )
+    .bind(PAGE_SIZE)
+    .bind(page_offset(page))
     .fetch_all(&state.pool)
     .await
     .unwrap_or_default();
@@ -811,6 +1087,7 @@ async fn audit_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     if rows_html.is_empty() {
         rows_html = "<tr><td colspan=\"4\">Aucun événement.</td></tr>".into();
     }
+    let has_more = page_offset(page) + PAGE_SIZE < total;
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -824,17 +1101,20 @@ async fn audit_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
   <main>
     {nav}
     <h1>Journal d'audit</h1>
-    <p>100 derniers événements (horodatage Unix). Les mêmes événements sont émis dans les logs JSON et, si <code>SYSLOG_HOST</code> est défini, vers votre serveur syslog.</p>
+    <p>Événements paginés (horodatage Unix). Les mêmes événements sont émis dans les logs JSON et, si <code>SYSLOG_HOST</code> est défini, vers votre serveur syslog.</p>
     <section>
       <table>
+        <caption>Page {page} — {total} événements au total</caption>
         <thead><tr><th scope="col">Horodatage</th><th scope="col">Acteur</th><th scope="col">Action</th><th scope="col">Détails</th></tr></thead>
         <tbody>{rows_html}</tbody>
       </table>
+      {pager}
     </section>
   </main>
 </body>
 </html>"#,
         nav = nav_html(),
+        pager = pager_html("/audit", page, has_more),
     );
     Html(html).into_response()
 }
@@ -849,10 +1129,18 @@ async fn delete_guest_data(
         Err(resp) => return resp,
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     if !crate::portal::is_valid_mac(&form.mac) {
-        return (StatusCode::BAD_REQUEST, "Adresse MAC invalide").into_response();
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Adresse invalide",
+            "L'adresse MAC saisie est invalide (format attendu : aa:bb:cc:dd:ee:ff).",
+        );
     }
     let res = sqlx::query("DELETE FROM sessions WHERE client_mac = ?")
         .bind(&form.mac)
@@ -870,7 +1158,11 @@ async fn delete_guest_data(
             .await;
             Redirect::to(&format!("/privacy?mac={}", form.mac)).into_response()
         }
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Erreur de suppression").into_response(),
+        Err(_) => html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Erreur serveur",
+            "La suppression a échoué.",
+        ),
     }
 }
 
@@ -884,22 +1176,63 @@ async fn save_settings(
         Err(resp) => return resp,
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     let theme = match form.portal_theme.as_str() {
         "light" | "dark" | "bowiz" => form.portal_theme.as_str(),
         _ => "bowiz",
     };
-    let _ = set_setting(&state.pool, "portal_title", &form.portal_title).await;
-    let _ = set_setting(&state.pool, "portal_subtitle", &form.portal_subtitle).await;
-    let _ = set_setting(&state.pool, "portal_theme", theme).await;
-    let _ = set_setting(&state.pool, "primary_color", &form.primary_color).await;
-    let _ = set_setting(&state.pool, "rgpd_notice", &form.rgpd_notice).await;
-    let _ = set_setting(&state.pool, "default_duration_min", &form.default_duration_min.to_string()).await;
+
+    if theme != "bowiz" {
+        match contrast_ratio_vs_white(&form.primary_color) {
+            Some(ratio) if ratio >= 4.5 => {}
+            Some(ratio) => {
+                return html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Contraste insuffisant",
+                    &format!(
+                        "La couleur {} offre un contraste de {:.2}:1 avec le texte blanc des boutons \
+                         (minimum WCAG 2.1 AA : 4.5:1). Choisissez une couleur plus foncée.",
+                        escape_html(&form.primary_color),
+                        ratio
+                    ),
+                );
+            }
+            None => {
+                return html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Couleur invalide",
+                    "La couleur principale doit être au format #rrggbb.",
+                );
+            }
+        }
+    }
+
+    for (key, value) in [
+        ("portal_title", form.portal_title.as_str()),
+        ("portal_subtitle", form.portal_subtitle.as_str()),
+        ("portal_theme", theme),
+        ("primary_color", form.primary_color.as_str()),
+        ("rgpd_notice", form.rgpd_notice.as_str()),
+        (
+            "default_duration_min",
+            &form.default_duration_min.to_string(),
+        ),
+    ] {
+        if let Err(e) = set_setting(&state.pool, key, value).await {
+            error!(setting = key, error = %e, "Échec de l'enregistrement du réglage");
+        }
+    }
 
     if let Some(pwd) = form.guest_password.filter(|s| !s.is_empty()) {
         if let Ok(hashed) = hash_password(&pwd) {
-            let _ = set_setting(&state.pool, "guest_password_hash", &hashed).await;
+            if let Err(e) = set_setting(&state.pool, "guest_password_hash", &hashed).await {
+                error!(error = %e, "Échec de l'enregistrement du mot de passe invité");
+            }
         }
     }
     log_event(
@@ -923,12 +1256,22 @@ async fn create_voucher(
         Err(resp) => return resp,
     };
     if !constant_time_eq(&csrf, &form._csrf) {
-        return (StatusCode::FORBIDDEN, "Jeton CSRF invalide").into_response();
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
     }
     let expires_at = match form.expires_at.as_deref().filter(|s| !s.is_empty()) {
         Some(dt) => match parse_datetime_local(dt) {
             Some(ts) => Some(ts),
-            None => return (StatusCode::BAD_REQUEST, "Date d'expiration invalide").into_response(),
+            None => {
+                return html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Date invalide",
+                    "La date d'expiration saisie est invalide.",
+                )
+            }
         },
         None => None,
     };
@@ -936,7 +1279,7 @@ async fn create_voucher(
     let hash = hash_voucher(&code, &state.config.master_key);
     let prefix = &code[..4];
 
-    let _ = sqlx::query(
+    if let Err(e) = sqlx::query(
         "INSERT INTO vouchers (code_hash, code_prefix, duration_minutes, max_devices, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
     )
@@ -947,14 +1290,20 @@ async fn create_voucher(
     .bind(expires_at)
     .bind(now_ts())
     .execute(&state.pool)
-    .await;
+    .await
+    {
+        error!(error = %e, "Échec de la création du voucher en base");
+    }
 
     log_event(
         &state.pool,
         state.config.syslog_host.as_deref(),
         &state.config.admin_user,
         "voucher_created",
-        &format!("prefix={prefix} duration={}min devices={} expires_at={:?}", form.duration_minutes, form.max_devices, expires_at),
+        &format!(
+            "prefix={prefix} duration={}min devices={} expires_at={:?}",
+            form.duration_minutes, form.max_devices, expires_at
+        ),
     )
     .await;
 
@@ -968,23 +1317,147 @@ async fn create_voucher(
     .into_response()
 }
 
+async fn confirm_delete_voucher(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteVoucherQuery>,
+) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(code_hash) = q.code_hash.filter(|h| !h.is_empty()) else {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Aucun voucher désigné.",
+        );
+    };
+    confirm_page(
+        "/vouchers/delete",
+        "Supprimer ce voucher",
+        "Cette action est définitive : les appareils qui n'ont pas encore utilisé ce bon ne pourront plus s'en servir.",
+        &csrf,
+        &[("code_hash", &code_hash)],
+    )
+}
+
+async fn confirm_revoke_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<RevokeSessionQuery>,
+) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(id) = q.id.filter(|i| !i.is_empty()) else {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Aucune session désignée.",
+        );
+    };
+    confirm_page(
+        "/sessions/revoke",
+        "Révoquer cette session",
+        "L'appareil sera déconnecté immédiatement du réseau Wi-Fi.",
+        &csrf,
+        &[("id", &id)],
+    )
+}
+
+async fn confirm_delete_guest_data(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DeleteMacQuery>,
+) -> Response {
+    let csrf = match require_auth(&state, &headers).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let Some(mac) = q.mac.filter(|m| !m.is_empty()) else {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Aucune adresse MAC désignée.",
+        );
+    };
+    confirm_page(
+        "/privacy/delete",
+        "Effacer les données de cette adresse MAC",
+        "Cette action est définitive et exerce le droit à l'effacement (RGPD art. 17).",
+        &csrf,
+        &[("mac", &mac)],
+    )
+}
+
+async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
+    let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
+        .bind(now_ts())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        state.metrics.render(active.max(0) as u64),
+    )
+        .into_response()
+}
+
+async fn version_endpoint() -> Response {
+    let body = format!(
+        "{{\"name\":\"BoWiz Portail\",\"version\":\"{}\"}}",
+        env!("CARGO_PKG_VERSION")
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_session_store_roundtrip() {
-        let store = SessionStore::default();
-        let (token, csrf) = store.create();
-        assert_eq!(store.csrf_of(&token).as_deref(), Some(csrf.as_str()));
-        store.remove(&token);
-        assert_eq!(store.csrf_of(&token), None);
+    #[tokio::test]
+    async fn test_session_store_roundtrip() {
+        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let key = [7u8; 32];
+        let (token, csrf) = create_session(&pool, &key).await.unwrap();
+        assert_eq!(
+            session_csrf(&pool, &key, &token).await.as_deref(),
+            Some(csrf.as_str())
+        );
+        remove_session(&pool, &key, &token).await;
+        assert_eq!(session_csrf(&pool, &key, &token).await, None);
     }
 
-    #[test]
-    fn test_session_store_unknown_token() {
-        let store = SessionStore::default();
-        assert_eq!(store.csrf_of("inexistant"), None);
+    #[tokio::test]
+    async fn test_session_store_unknown_token() {
+        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let key = [7u8; 32];
+        assert_eq!(session_csrf(&pool, &key, "inexistant").await, None);
+    }
+
+    #[tokio::test]
+    async fn test_session_wrong_master_key() {
+        let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let (token, _) = create_session(&pool, &[1u8; 32]).await.unwrap();
+        assert_eq!(session_csrf(&pool, &[2u8; 32], &token).await, None);
     }
 
     #[test]

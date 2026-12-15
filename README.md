@@ -95,7 +95,15 @@ Variables d'environnement complémentaires :
   accepte de rediriger l'invité après connexion. **Non défini = aucune redirection externe**
   (protection contre l'open redirect).
 - `SYSLOG_HOST` : `hôte:port` d'un serveur syslog (UDP, RFC 3164) recevant les événements d'audit.
+- `AUDIT_RETENTION_DAYS` : rétention du journal d'audit (purge automatique, 365 jours par défaut).
 - `GDPR_RETENTION_EXTRA_SEC` : durée de conservation supplémentaire des sessions après expiration.
+
+Les identifiants UniFi (`UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS`) sont chiffrés en base avec la clé
+maître au premier démarrage : les variables d'environnement ne sont requises qu'une fois.
+
+Supervision : `GET :8081/metrics` (format Prometheus) et `GET :8081/version`. Consultez
+[docs/OPERATIONS.md](docs/OPERATIONS.md) (sauvegarde, rotation de clé, syslog) et
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration côté UniFi
 
