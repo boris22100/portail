@@ -27,13 +27,24 @@ impl AppConfig {
             .try_into()
             .map_err(|_| anyhow::anyhow!("La clé maître doit faire exactement 32 octets (64 chars hex)"))?;
 
+        const WEAK_DEFAULTS: &[&str] = &["ChangeMeStrongPass!", "ChangeMeSuperSecret!", "ChangeMeSuperSecret2026!", "admin", "password", "12345678"];
+        let admin_user = env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into());
+        let admin_password = env::var("ADMIN_PASSWORD")
+            .context("ADMIN_PASSWORD doit être défini explicitement : aucune valeur par défaut n'est acceptée en production")?;
+        if admin_password.len() < 12 {
+            anyhow::bail!("ADMIN_PASSWORD doit contenir au moins 12 caractères");
+        }
+        if WEAK_DEFAULTS.contains(&admin_password.as_str()) {
+            anyhow::bail!("ADMIN_PASSWORD correspond à un mot de passe par défaut connu : choisissez-en un autre");
+        }
+
         Ok(Self {
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "data/portal.db".into()),
             portal_listen: env::var("PORTAL_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into()),
             admin_listen: env::var("ADMIN_LISTEN").unwrap_or_else(|_| "0.0.0.0:8081".into()),
             master_key,
-            admin_user: env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into()),
-            admin_password: env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "ChangeMeStrongPass!".into()),
+            admin_user,
+            admin_password,
             unifi_url: env::var("UNIFI_URL").ok().filter(|s| !s.is_empty()),
             unifi_user: env::var("UNIFI_USER").ok().filter(|s| !s.is_empty()),
             unifi_pass: env::var("UNIFI_PASS").ok().filter(|s| !s.is_empty()),

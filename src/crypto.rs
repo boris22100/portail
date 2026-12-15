@@ -36,10 +36,24 @@ pub fn hash_voucher(code: &str, master_key: &[u8; 32]) -> String {
 }
 
 pub fn generate_voucher_code() -> String {
-    let mut bytes = [0u8; 5];
+    let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
     let raw = hex::encode(bytes).to_uppercase();
-    format!("{}-{}", &raw[0..5], &raw[5..10])
+    format!("{}-{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12], &raw[12..16])
+}
+
+pub fn generate_session_token() -> String {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[allow(dead_code)]
@@ -99,8 +113,26 @@ mod tests {
     #[test]
     fn test_voucher_format() {
         let code = generate_voucher_code();
-        assert_eq!(code.len(), 11);
-        assert_eq!(&code[5..6], "-");
+        assert_eq!(code.len(), 19);
+        assert_eq!(&code[4..5], "-");
+        assert_eq!(&code[9..10], "-");
+        assert_eq!(&code[14..15], "-");
+    }
+
+    #[test]
+    fn test_constant_time_eq() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn test_session_token_uniqueness() {
+        let a = generate_session_token();
+        let b = generate_session_token();
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
     }
 
     #[test]

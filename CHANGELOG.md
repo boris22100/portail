@@ -3,6 +3,24 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [Unreleased]
+
+### Ajouté
+- Licence **AGPL-3.0** avec option de licence commerciale.
+- Authentification administrateur par **session cookie** (`HttpOnly`, `SameSite=Strict`) avec page de connexion, déconnexion et expiration après 8 h d'inactivité (remplace l'authentification HTTP Basic).
+- Protection **CSRF** (jeton synchronisé pour les pages authentifiées, double-submit pour la connexion) sur tous les formulaires d'administration.
+- **Limitation de débit** : 10 tentatives/minute par IP sur la connexion admin et sur l'autorisation du portail invité.
+- Endpoints **RGPD** dans l'administration : recherche par adresse MAC, export CSV (portabilité) et effacement (droit à l'oubli, art. 17).
+
+### Modifié
+- **Fail-fast** au démarrage : `ADMIN_PASSWORD` est obligatoire, doit faire au moins 12 caractères et ne peut plus correspondre à un mot de passe par défaut connu (aucune valeur par défaut dans le binaire).
+- Les vouchers passent à **64 bits d'entropie** (format `XXXX-XXXX-XXXX-XXXX`).
+- La réclamation d'un voucher est désormais **atomique** (`UPDATE ... WHERE used_count < max_devices`) : le quota d'appareils ne peut plus être dépassé en cas de connexions simultanées.
+
+### Sécurité
+- Comparaison des identifiants admin en temps constant (`src/crypto.rs`).
+- Les anciens vouchers au format court restent acceptés (leur valeur de hachage est inchangée).
+
 ## [0.1.0] - 2026-12-15
 
 ### Ajouté

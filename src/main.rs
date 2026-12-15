@@ -4,12 +4,14 @@ mod crypto;
 mod db;
 mod drivers;
 mod portal;
+mod ratelimit;
 
 use anyhow::Result;
 use config::AppConfig;
 use drivers::{unifi::UnifiDriver, CaptiveDriver};
+use ratelimit::RateLimiter;
 use sqlx::SqlitePool;
-use std::{env, net::TcpStream, process, sync::Arc, time::Duration};
+use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -17,6 +19,9 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub config: AppConfig,
     pub driver: Option<Arc<dyn CaptiveDriver>>,
+    pub admin_sessions: admin::SessionStore,
+    pub admin_limiter: RateLimiter,
+    pub portal_limiter: RateLimiter,
 }
 
 #[tokio::main]
@@ -61,6 +66,9 @@ async fn main() -> Result<()> {
         pool,
         config: cfg.clone(),
         driver,
+        admin_sessions: admin::SessionStore::default(),
+        admin_limiter: RateLimiter::new(10, Duration::from_secs(60)),
+        portal_limiter: RateLimiter::new(10, Duration::from_secs(60)),
     });
 
     let portal_app = portal::router(state.clone());
@@ -72,8 +80,14 @@ async fn main() -> Result<()> {
     info!(portal = %cfg.portal_listen, admin = %cfg.admin_listen, "Serveurs démarrés");
 
     tokio::try_join!(
-        axum::serve(portal_listener, portal_app),
-        axum::serve(admin_listener, admin_app),
+        axum::serve(
+            portal_listener,
+            portal_app.into_make_service_with_connect_info::<SocketAddr>(),
+        ),
+        axum::serve(
+            admin_listener,
+            admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+        ),
     )?;
 
     Ok(())
