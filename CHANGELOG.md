@@ -3,7 +3,25 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-15
+
+### Sécurité
+- **Correctifs de l'audit post-livraison** :
+  - le rate limiting et le flag `Secure` des cookies ne lisent plus `X-Forwarded-For`/`X-Forwarded-Proto` sans confiance explicite : nouvelles variables `TRUST_PROXY_HEADERS` (défaut `false`) et `FORCE_SECURE_COOKIES` — sans proxy de confiance déclaré, l'IP socket fait foi et le contournement du rate limiting par en-têtes forgés est impossible ;
+  - validation du nom de site UniFi (`[a-z0-9-]`) avant tout appel au contrôleur (fin de la manipulation de chemin via l'URL du portail) ;
+  - `ADMIN_USER` validé au démarrage (fail-fast) et encodé dans l'URI `otpauth://` ; URI échappé dans la page 2FA ;
+  - anti-rejeu du code TOTP (migration `0006_totp_last_used`) : un code validé ne peut plus resservir dans sa fenêtre de 30 s ;
+  - export CSV neutralisé contre l'injection de formule (`=`, `+`, `-`, `@`) ;
+  - mot de passe invité : 12 caractères minimum ; durées de voucher plafonnées à 30 jours et 1000 appareils ; longueur maximale des réglages du portail ;
+  - `Cache-Control: no-store` sur toutes les pages d'administration.
+
+### Corrigé
+- **`get_setting` sur PostgreSQL** : requête restée sans traduction de placeholder — les réglages (titre, mention RGPD, thème, mot de passe invité) retombaient silencieusement sur leurs défauts et l'authentification par mot de passe invité était inopérante en mode PostgreSQL. Le smoke CI couvre désormais la page portail et la réclamation d'un voucher.
+- **Piste d'audit** : les actions (logout, vouchers, révocation, RGPD, réglages) sont attribuées au compte connecté et non plus au compte d'amorçage.
+- **RBAC cohérent** : l'observateur accède au tableau de bord et gère sa propre 2FA (page `/users` restreinte à « Mon compte ») ; seuls les administrateurs voient la liste des comptes et l'ajout.
+- **Quota en mode dégradé** : l'échec du contrôleur ne consomme plus l'appareil du voucher (décrément à la mise en file, autorisation rejeuée ensuite).
+- **File de reprise multi-réplicas** : revendication atomique des autorisations en attente (`claimed_at`, migration `0007_pending_claimed`, `FOR UPDATE SKIP LOCKED` sur PostgreSQL) — plus de rejeux ni de webhooks en double.
+- **Healthcheck Docker** : vérifie désormais `/healthz` (base de données incluse) et non plus un simple connect TCP.
 
 ### Sécurité
 - **Comptes admin multiples avec rôles et 2FA TOTP** : création/suppression de comptes (rôles `admin` et `observateur` — l'observateur est en lecture seule), activation de la double authentification TOTP (RFC 6238, QR code otpauth://) depuis `/users`, secret chiffré AES-256-GCM en base. Un mot de passe passe obligatoire au premier démarrage (bootstrap).
