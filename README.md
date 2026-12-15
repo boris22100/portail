@@ -50,7 +50,7 @@ services:
       - ADMIN_LISTEN=0.0.0.0:8081
       - MASTER_KEY_FILE=/run/secrets/master_encryption_key
       - ADMIN_USER=admin
-      - ADMIN_PASSWORD=ChangeMeSuperSecret!
+      - ADMIN_PASSWORD=Utilisez-Un-Mot-De-Passe-Fort-Ici
       # Connexion UniFi (laisser commenté pour le mode DRY-RUN)
       # - UNIFI_URL=https://192.168.1.1
       # - UNIFI_USER=captive-api
@@ -74,6 +74,17 @@ Lance le conteneur :
 docker compose up -d
 ```
 
+## Interface d'administration
+
+L'administration est accessible sur `:8081` via une page de connexion (`/login`) protégée par
+`ADMIN_USER` et `ADMIN_PASSWORD`. Le serveur **refuse de démarrer** si `ADMIN_PASSWORD` est absent,
+trop court (< 12 caractères) ou correspond à un mot de passe par défaut connu. La session utilise
+un cookie `HttpOnly` / `SameSite=Strict` avec protection CSRF, et les tentatives de connexion sont
+limitées en débit.
+
+Une section **Données personnelles (RGPD)** permet de rechercher, exporter (CSV) et effacer les
+données associées à une adresse MAC (droits d'accès, de portabilité et à l'effacement).
+
 ## Configuration côté UniFi
 
 1. Dans **Settings > Insights / Hotspot Manager > Landing Page**, active **External Portal Server**.
@@ -87,3 +98,10 @@ Un script permet de lancer localement les tests unitaires Rust, Gitleaks, Trivy 
 ```bash
 ./scripts/ci-local.sh
 ```
+
+## Licence
+
+Ce projet est distribué sous licence **[AGPL-3.0](LICENSE)**. Toute utilisation, modification ou
+redistribution doit respecter les termes de cette licence (le code source des versions modifiées
+et hébergées en réseau doit être partagé). Pour intégrer BoWiz Portail dans un produit propriétaire
+sans libérer votre code, contactez-nous pour obtenir une **licence commerciale**.

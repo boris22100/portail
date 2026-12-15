@@ -2,17 +2,18 @@ use crate::{
     crypto::{escape_html, hash_voucher, verify_password},
     db::{get_setting, now_ts},
     drivers::{AuthGrant, GuestRequest},
+    ratelimit::client_ip,
     AppState,
 };
 use axum::{
-    extract::{Form, Path, Query, State},
-    http::{header, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Redirect},
+    extract::{ConnectInfo, Form, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
     Router,
 };
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -160,9 +161,21 @@ async fn show_portal(
 
 async fn authorize_guest(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(site): Path<String>,
+    headers: HeaderMap,
     Form(form): Form<AuthForm>,
-) -> impl IntoResponse {
+) -> Response {
+    let ip = client_ip(&headers, addr);
+    if !state.portal_limiter.check(&ip) {
+        warn!(ip = %ip, "Trop de tentatives d'authentification, requête rejetée");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'><title>Trop de tentatives</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>Trop de tentatives</h1><p>Réessayez dans une minute.</p></main></body></html>"),
+        )
+            .into_response();
+    }
+
     let ap = form.ap_mac.clone().unwrap_or_default();
     let redir = form.redirect_url.clone().unwrap_or_default();
 
@@ -177,22 +190,26 @@ async fn authorize_guest(
     let mut auth_method = "";
 
     let v_hash = hash_voucher(&form.code, &state.config.master_key);
-    let row: Option<(i64, i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = sqlx::query_as(
-        "SELECT duration_minutes, max_devices, used_count, quota_mb, up_kbps, down_kbps, expires_at
-         FROM vouchers WHERE code_hash = ?",
+    let claim = sqlx::query(
+        "UPDATE vouchers SET used_count = used_count + 1
+         WHERE code_hash = ? AND used_count < max_devices AND (expires_at IS NULL OR expires_at > ?)",
     )
     .bind(&v_hash)
-    .fetch_optional(&state.pool)
-    .await
-    .unwrap_or(None);
+    .bind(now_ts())
+    .execute(&state.pool)
+    .await;
 
-    if let Some((dur, max_dev, used, quota, up, down, exp)) = row {
-        let not_expired = exp.map(|e| e > now_ts()).unwrap_or(true);
-        if used < max_dev && not_expired {
-            let _ = sqlx::query("UPDATE vouchers SET used_count = used_count + 1 WHERE code_hash = ?")
-                .bind(&v_hash)
-                .execute(&state.pool)
-                .await;
+    if claim.map(|r| r.rows_affected() > 0).unwrap_or(false) {
+        type VoucherGrant = (i64, Option<i64>, Option<i64>, Option<i64>);
+        let row: Option<VoucherGrant> = sqlx::query_as(
+            "SELECT duration_minutes, quota_mb, up_kbps, down_kbps FROM vouchers WHERE code_hash = ?",
+        )
+        .bind(&v_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+
+        if let Some((dur, quota, up, down)) = row {
             grant = Some(AuthGrant {
                 duration_minutes: dur as u32,
                 up_kbps: up.map(|v| v as u32),
