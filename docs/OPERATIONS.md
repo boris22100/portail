@@ -1,0 +1,83 @@
+# Guide d'exploitation (Operations)
+
+Ce document couvre les opérations courantes : sauvegarde/restauration, rotation de la clé
+maître, collecte des journaux d'audit et variables de configuration.
+
+## Variables de configuration
+
+| Variable | Défaut | Rôle |
+| :--- | :--- | :--- |
+| `ADMIN_USER` | `admin` | Identifiant de l'interface d'administration |
+| `ADMIN_PASSWORD` | — (obligatoire) | Mot de passe admin (≥ 12 caractères, valeurs par défaut refusées) |
+| `MASTER_KEY_FILE` | `secrets/master.key` | Clé maître hex 32 octets (pepper vouchers + chiffrement au repos) |
+| `DB_PATH` | `data/portal.db` | Base SQLite (WAL) |
+| `PORTAL_LISTEN` | `0.0.0.0:8080` | Écoute du portail invité |
+| `ADMIN_LISTEN` | `0.0.0.0:8081` | Écoute de l'administration (réseau privé / VPN uniquement) |
+| `ALLOWED_REDIRECT_HOSTS` | — | Liste d'hôtes autorisés pour la redirection post-connexion (aucune redirection externe si vide) |
+| `SYSLOG_HOST` | — | `hôte:port` d'un collecteur syslog UDP (RFC 3164) pour les événements d'audit |
+| `GDPR_RETENTION_EXTRA_SEC` | `3600` | Conservation supplémentaire des sessions après expiration |
+| `AUDIT_RETENTION_DAYS` | `365` | Rétention du journal d'audit (purge automatique) |
+| `UNIFI_URL` / `UNIFI_USER` / `UNIFI_PASS` | — | Contrôleur UniFi. Premier démarrage : les variables chiffrées sont persistées en base ; ensuite la base suffit (supprimez les variables pour n'utiliser que la base) |
+| `UNIFI_IS_OS` | `true` | Contrôleur UniFi OS (`/api/auth/login`) ou classique |
+| `UNIFI_INSECURE_TLS` | `false` | ⚠️ Désactive la validation TLS du contrôleur (WARN au démarrage) |
+
+## Sauvegarde et restauration
+
+La base est SQLite en mode WAL. Pour une sauvegarde cohérente à chaud, utilisez le commande
+`sqlite3` avec le checkpoint WAL :
+
+```bash
+# Sauvegarde cohérente (à chaud)
+sqlite3 /data/portal.db ".backup '/backups/portal-$(date +%F).db'"
+
+# Ou, conteneur arrêté, simple copie des trois fichiers
+cp /data/portal.db* /backups/
+```
+
+**Restauration** : arrêtez le conteneur, remplacez `portal.db` (et supprimez les fichiers
+`portal.db-wal` / `portal.db-shm` obsolètes), redémarrez. La clé maître n'est pas nécessaire
+pour lire une sauvegarde : elle est requise pour que l'application déchiffre les secrets
+UnityFi et vérifie les vouchers — **sauvegardez `secrets/master.key` séparément**.
+
+Plan recommandé : sauvegarde quotidienne de la base + copie hors site de la clé maître,
+test de restauration trimestriel.
+
+## Rotation de la clé maître
+
+La clé maître protège les vouchers (SHA-256 + pepper) et chiffre les identifiants UniFi en base.
+**La faire tourner invalide tous les vouchers existants.** Procédure :
+
+1. Prévenir les utilisateurs (les vouchers en cours cessent de fonctionner).
+2. Désactiver la génération de nouveaux vouchers (fenêtre de maintenance).
+3. Générer une nouvelle clé : `head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'`.
+4. Remplacer `secrets/master.key`, redémarrer le conteneur.
+5. Supprimer les vouchers obsolètes via l'interface (`/vouchers`) et régénérer selon besoin.
+6. Les identifiants UniFi chiffrés sont re-chiffrés automatiquement au prochain démarrage
+   si `UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS` sont fournis en variables d'environnement ;
+   sinon, ressaisissez-les une fois pour les re-chiffrer avec la nouvelle clé.
+
+## Journaux et audit
+
+- **Logs applicatifs** : JSON structuré sur stdout (filtrable avec `RUST_LOG`), événements
+  d'audit avec `target: "audit"`.
+- **Syslog** : définir `SYSLOG_HOST` (ex. `syslog.interne:514`) pour dupliquer les événements
+  d'audit vers un collecteur (UDP, RFC 3164). Fire-and-forget : un collecteur indisponible
+  ne bloque pas le portail, les événements restent en base.
+- **Interface** : page `/audit` (100 derniers événements), purge automatique au-delà de
+  `AUDIT_RETENTION_DAYS`.
+
+## Métriques et supervision
+
+- `GET :8081/metrics` : exposition Prometheus (tentatives d'authentification ok/échec/rate-limit,
+  connexions admin, sessions actives). À scraper depuis le réseau d'administration uniquement.
+- `GET :8081/version` : version du binaire.
+- Healthcheck natif : `/captive-portal healthcheck` (utilisé par le conteneur).
+
+## Limites connues
+
+- **Mono-instance** : les sessions d'administration et les compteurs de rate limiting vivent
+  en mémoire. Un déploiement multi-réplicas nécessiterait de les persister (roadmap).
+- **SQLite** : adapté aux sites d'une taille raisonnable ; pas de haute disponibilité native.
+- La MAC du client est fournie par le flux du portail captif UniFi et validée en format, mais
+  elle reste spooﬁable par un client malveillant du même réseau (limite inhérente au modèle
+  external captive portal).

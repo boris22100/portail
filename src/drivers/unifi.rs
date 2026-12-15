@@ -53,7 +53,10 @@ impl UnifiDriver {
             .await?;
 
         if !resp.status().is_success() {
-            return Err(anyhow!("Échec authentification UniFi: HTTP {}", resp.status()));
+            return Err(anyhow!(
+                "Échec authentification UniFi: HTTP {}",
+                resp.status()
+            ));
         }
 
         let csrf = resp
@@ -104,7 +107,10 @@ impl CaptiveDriver for UnifiDriver {
 
         let resp = builder.send().await?;
         if !resp.status().is_success() {
-            return Err(anyhow!("UniFi authorize-guest refusé: HTTP {}", resp.status()));
+            return Err(anyhow!(
+                "UniFi authorize-guest refusé: HTTP {}",
+                resp.status()
+            ));
         }
         Ok(())
     }
@@ -120,7 +126,10 @@ impl CaptiveDriver for UnifiDriver {
         }
         let resp = builder.send().await?;
         if !resp.status().is_success() {
-            return Err(anyhow!("UniFi unauthorize-guest refusé: HTTP {}", resp.status()));
+            return Err(anyhow!(
+                "UniFi unauthorize-guest refusé: HTTP {}",
+                resp.status()
+            ));
         }
         Ok(())
     }

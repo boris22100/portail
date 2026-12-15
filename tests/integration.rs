@@ -1,0 +1,346 @@
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+    Router,
+};
+use captive_portal::{
+    admin, config::AppConfig, db, metrics::Metrics, portal, ratelimit::RateLimiter, AppState,
+};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tower::ServiceExt;
+
+struct TestApp {
+    admin: Router,
+    portal: Router,
+    state: Arc<AppState>,
+}
+
+fn test_config(master_key: [u8; 32]) -> AppConfig {
+    AppConfig {
+        db_path: String::new(),
+        portal_listen: "127.0.0.1:0".into(),
+        admin_listen: "127.0.0.1:0".into(),
+        master_key,
+        admin_user: "admin".into(),
+        admin_password: "mot-de-passe-de-test-solide".into(),
+        unifi_url: None,
+        unifi_user: None,
+        unifi_pass: None,
+        unifi_is_os: true,
+        unifi_insecure_tls: false,
+        gdpr_retention_extra_sec: 3600,
+        audit_retention_sec: 365 * 86400,
+        allowed_redirect_hosts: vec!["monsite.fr".into()],
+        syslog_host: None,
+    }
+}
+
+async fn setup() -> TestApp {
+    let db_path = std::env::temp_dir().join(format!("portail-test-{}.db", uuid::Uuid::new_v4()));
+    let pool = db::init_db(db_path.to_str().unwrap()).await.unwrap();
+    let config = test_config([7u8; 32]);
+    let state = Arc::new(AppState {
+        pool,
+        config,
+        driver: None,
+        admin_sessions: admin::SessionStore::default(),
+        admin_limiter: RateLimiter::new(100, Duration::from_secs(60)),
+        portal_limiter: RateLimiter::new(100, Duration::from_secs(60)),
+        metrics: Metrics::default(),
+    });
+    TestApp {
+        admin: admin::router(state.clone()),
+        portal: portal::router(state.clone()),
+        state,
+    }
+}
+
+fn test_connect_info() -> axum::extract::ConnectInfo<SocketAddr> {
+    axum::extract::ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 45678)))
+}
+
+fn get(uri: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut builder = Request::builder().uri(uri).extension(test_connect_info());
+    if let Some(c) = cookie {
+        builder = builder.header("cookie", c);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+fn post_form(uri: &str, cookie: Option<&str>, body: &str) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .extension(test_connect_info())
+        .header("content-type", "application/x-www-form-urlencoded");
+    if let Some(c) = cookie {
+        builder = builder.header("cookie", c);
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .find_map(|v| {
+            let s = v.to_str().ok()?;
+            let (k, rest) = s.split_once('=')?;
+            (k == name)
+                .then(|| rest.split(';').next().map(|v| format!("{k}={v}")))
+                .flatten()
+        })
+}
+
+async fn body_text(body: axum::body::Body) -> String {
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
+#[tokio::test]
+async fn admin_requires_session() {
+    let app = setup().await;
+    let resp = app.admin.clone().oneshot(get("/", None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers().get("location").unwrap(), "/login");
+}
+
+#[tokio::test]
+async fn login_flow_sets_session() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    if resp.status() != StatusCode::SEE_OTHER {
+        panic!(
+            "status={} body={:?}",
+            resp.status(),
+            body_text(resp.into_body()).await
+        );
+    }
+    assert!(cookie_value(resp.headers(), "admin_session").is_some());
+}
+
+#[tokio::test]
+async fn login_rejects_bad_csrf_and_bad_credentials() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            None,
+            "username=admin&password=mot-de-passe-de-test-solide&_csrf=bad",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mauvais-mot-de-passe&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn full_voucher_flow() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    let session_cookie = cookie_value(resp.headers(), "admin_session").unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&session_cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dashboard = body_text(resp.into_body()).await;
+    let session_csrf = dashboard
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/vouchers",
+            Some(&session_cookie),
+            &format!("_csrf={session_csrf}&duration_minutes=60&max_devices=1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    let code = page
+        .split("<strong>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            &format!("client_mac=aa:bb:cc:dd:ee:ff&code={code}&consent=on"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            &format!("client_mac=11:22:33:44:55:66&code={code}&consent=on"),
+        ))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Code ou mot de passe invalide"));
+
+    let sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(sessions, 1);
+}
+
+#[tokio::test]
+async fn portal_rejects_missing_consent_and_bad_mac() {
+    let app = setup().await;
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            "client_mac=aa:bb:cc:dd:ee:ff&code=x",
+        ))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("conditions RGPD"));
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            "client_mac=not-a-mac&code=x&consent=on",
+        ))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Adresse MAC client invalide"));
+}
+
+#[tokio::test]
+async fn admin_pages_require_auth() {
+    let app = setup().await;
+    for path in [
+        "/vouchers",
+        "/sessions",
+        "/privacy",
+        "/audit",
+        "/vouchers/delete?code_hash=x",
+    ] {
+        let resp = app.admin.clone().oneshot(get(path, None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER, "path {path}");
+    }
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/metrics", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app.admin.oneshot(get("/version", None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let text = body_text(resp.into_body()).await;
+    assert!(text.contains("version"));
+}

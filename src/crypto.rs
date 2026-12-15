@@ -39,7 +39,13 @@ pub fn generate_voucher_code() -> String {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
     let raw = hex::encode(bytes).to_uppercase();
-    format!("{}-{}-{}-{}", &raw[0..4], &raw[4..8], &raw[8..12], &raw[12..16])
+    format!(
+        "{}-{}-{}-{}",
+        &raw[0..4],
+        &raw[4..8],
+        &raw[8..12],
+        &raw[12..16]
+    )
 }
 
 pub fn generate_session_token() -> String {
@@ -53,10 +59,46 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
 }
 
-#[allow(dead_code)]
+fn srgb_channel_lin(c: f64) -> f64 {
+    if c <= 0.03928 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(r: u8, g: u8, b: u8) -> f64 {
+    let (r, g, b) = (r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0);
+    0.2126 * srgb_channel_lin(r) + 0.7152 * srgb_channel_lin(g) + 0.0722 * srgb_channel_lin(b)
+}
+
+pub fn parse_hex_color(color: &str) -> Option<(u8, u8, u8)> {
+    let hex = color.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+/// Ratio de contraste WCAG 2.1 entre une couleur hexadécimale et le blanc
+/// (couleur du texte des boutons des thèmes Clair/Sombre).
+pub fn contrast_ratio_vs_white(color: &str) -> Option<f64> {
+    let (r, g, b) = parse_hex_color(color)?;
+    let l1 = relative_luminance(r, g, b);
+    let l2 = relative_luminance(255, 255, 255);
+    let (min, max) = if l1 < l2 { (l1, l2) } else { (l2, l1) };
+    Some((max + 0.05) / (min + 0.05))
+}
+
 pub fn encrypt_secret(plaintext: &str, key: &[u8; 32]) -> Result<String> {
     let cipher = Aes256Gcm::new(key.into());
     let mut nonce_bytes = [0u8; 12];
@@ -70,7 +112,6 @@ pub fn encrypt_secret(plaintext: &str, key: &[u8; 32]) -> Result<String> {
     Ok(hex::encode(out))
 }
 
-#[allow(dead_code)]
 pub fn decrypt_secret(hex_data: &str, key: &[u8; 32]) -> Result<String> {
     let data = hex::decode(hex_data)?;
     if data.len() < 13 {
@@ -107,7 +148,10 @@ mod tests {
     #[test]
     fn test_voucher_hash_deterministic() {
         let key = [42u8; 32];
-        assert_eq!(hash_voucher("ab123-cd456", &key), hash_voucher(" AB123-CD456 ", &key));
+        assert_eq!(
+            hash_voucher("ab123-cd456", &key),
+            hash_voucher(" AB123-CD456 ", &key)
+        );
     }
 
     #[test]
@@ -133,6 +177,27 @@ mod tests {
         let b = generate_session_token();
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_parse_hex_color() {
+        assert_eq!(parse_hex_color("#1d4ed8"), Some((0x1d, 0x4e, 0xd8)));
+        assert_eq!(parse_hex_color("1d4ed8"), None);
+        assert_eq!(parse_hex_color("#12345"), None);
+        assert_eq!(parse_hex_color("#gggggg"), None);
+    }
+
+    #[test]
+    fn test_contrast_ratio_vs_white() {
+        let dark_blue = contrast_ratio_vs_white("#1d4ed8").unwrap();
+        assert!(
+            dark_blue >= 4.5,
+            "1d4ed8 devrait passer AA, ratio {dark_blue}"
+        );
+        let yellow = contrast_ratio_vs_white("#ffff00").unwrap();
+        assert!(yellow < 2.0, "jaune sur blanc doit échouer, ratio {yellow}");
+        assert_eq!(contrast_ratio_vs_white("#ffffff"), Some(1.0));
+        assert_eq!(contrast_ratio_vs_white("nonsense"), None);
     }
 
     #[test]

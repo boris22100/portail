@@ -1,28 +1,41 @@
-mod admin;
-mod audit;
-mod config;
-mod crypto;
-mod db;
-mod drivers;
-mod portal;
-mod ratelimit;
-
 use anyhow::Result;
-use config::AppConfig;
-use drivers::{unifi::UnifiDriver, CaptiveDriver};
-use ratelimit::RateLimiter;
+use captive_portal::drivers::{unifi::UnifiDriver, CaptiveDriver};
+use captive_portal::{
+    admin, config::AppConfig, db, metrics::Metrics, ratelimit::RateLimiter, AppState,
+};
 use sqlx::SqlitePool;
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
-pub struct AppState {
-    pub pool: SqlitePool,
-    pub config: AppConfig,
-    pub driver: Option<Arc<dyn CaptiveDriver>>,
-    pub admin_sessions: admin::SessionStore,
-    pub admin_limiter: RateLimiter,
-    pub portal_limiter: RateLimiter,
+/// Résout un identifiant UniFi : la variable d'environnement est prioritaire et
+/// persistée chiffrée en base ; sinon lecture déchiffrée depuis la base.
+async fn resolve_credential(
+    pool: &SqlitePool,
+    key: &str,
+    env_var: &str,
+    env_value: Option<&String>,
+    master_key: &[u8; 32],
+) -> Option<String> {
+    if let Some(value) = env_value {
+        if let Err(e) = db::set_setting_encrypted(pool, key, value, master_key).await {
+            error!(setting = key, error = %e, "Échec du chiffrement de l'identifiant en base");
+        }
+        return Some(value.clone());
+    }
+    match db::get_setting_decrypted(pool, key, master_key).await {
+        Some(value) => {
+            info!(
+                setting = key,
+                "Identifiant UniFi lu depuis la base (chiffré au repos)"
+            );
+            Some(value)
+        }
+        None => {
+            info!(setting = key, env_var, "Identifiant UniFi non configuré");
+            None
+        }
+    }
 }
 
 #[tokio::main]
@@ -44,17 +57,47 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     let pool = db::init_db(&cfg.db_path).await?;
-    db::spawn_gdpr_purge_task(pool.clone(), cfg.gdpr_retention_extra_sec);
+    db::spawn_gdpr_purge_task(
+        pool.clone(),
+        cfg.gdpr_retention_extra_sec,
+        cfg.audit_retention_sec,
+    );
 
-    let driver: Option<Arc<dyn CaptiveDriver>> = match (&cfg.unifi_url, &cfg.unifi_user, &cfg.unifi_pass) {
+    if cfg.unifi_insecure_tls {
+        warn!("UNIFI_INSECURE_TLS activé : le certificat TLS du contrôleur n'est pas validé. À réserver aux environnements de test.");
+    }
+    if cfg.allowed_redirect_hosts.is_empty() {
+        info!("ALLOWED_REDIRECT_HOSTS non défini : les redirections externes après connexion seront ignorées");
+    }
+
+    let unifi_url = resolve_credential(
+        &pool,
+        "unifi_url",
+        "UNIFI_URL",
+        cfg.unifi_url.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    let unifi_user = resolve_credential(
+        &pool,
+        "unifi_user",
+        "UNIFI_USER",
+        cfg.unifi_user.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    let unifi_pass = resolve_credential(
+        &pool,
+        "unifi_pass",
+        "UNIFI_PASS",
+        cfg.unifi_pass.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+
+    let driver: Option<Arc<dyn CaptiveDriver>> = match (&unifi_url, &unifi_user, &unifi_pass) {
         (Some(url), Some(user), Some(pass)) => {
             info!(unifi_url = %url, "Driver UniFi activé");
-            if cfg.unifi_insecure_tls {
-                warn!("UNIFI_INSECURE_TLS activé : le certificat TLS du contrôleur n'est pas validé. À réserver aux environnements de test.");
-            }
-            if cfg.allowed_redirect_hosts.is_empty() {
-                info!("ALLOWED_REDIRECT_HOSTS non défini : les redirections externes après connexion seront ignorées");
-            }
             Some(Arc::new(UnifiDriver::new(
                 url.clone(),
                 user.clone(),
@@ -64,7 +107,7 @@ async fn main() -> Result<()> {
             )))
         }
         _ => {
-            info!("UNIFI_URL non défini : démarrage en mode DRY-RUN");
+            info!("Identifiants UniFi incomplets : démarrage en mode DRY-RUN");
             None
         }
     };
@@ -76,9 +119,10 @@ async fn main() -> Result<()> {
         admin_sessions: admin::SessionStore::default(),
         admin_limiter: RateLimiter::new(10, Duration::from_secs(60)),
         portal_limiter: RateLimiter::new(10, Duration::from_secs(60)),
+        metrics: Metrics::default(),
     });
 
-    let portal_app = portal::router(state.clone());
+    let portal_app = captive_portal::portal::router(state.clone());
     let admin_app = admin::router(state);
 
     let portal_listener = TcpListener::bind(&cfg.portal_listen).await?;

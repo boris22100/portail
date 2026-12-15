@@ -15,7 +15,7 @@ use axum::{
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 use tower_http::set_header::SetResponseHeaderLayer;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -61,7 +61,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 pub fn is_valid_mac(mac: &str) -> bool {
     let parts: Vec<&str> = mac.split(':').collect();
-    parts.len() == 6 && parts.iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 pub fn redirect_host(url: &str) -> Option<String> {
@@ -109,15 +112,38 @@ async fn render_page(
     url: &str,
     error_msg: Option<&str>,
 ) -> Html<String> {
-    let title = escape_html(&get_setting(&state.pool, "portal_title").await.unwrap_or_else(|| "Accès Wi-Fi Invité".into()));
-    let subtitle = escape_html(&get_setting(&state.pool, "portal_subtitle").await.unwrap_or_default());
-    let color = escape_html(&get_setting(&state.pool, "primary_color").await.unwrap_or_else(|| "#1d4ed8".into()));
-    let theme = get_setting(&state.pool, "portal_theme").await.unwrap_or_else(|| "bowiz".into());
-    let rgpd = escape_html(&get_setting(&state.pool, "rgpd_notice").await.unwrap_or_default());
+    let title = escape_html(
+        &get_setting(&state.pool, "portal_title")
+            .await
+            .unwrap_or_else(|| "Accès Wi-Fi Invité".into()),
+    );
+    let subtitle = escape_html(
+        &get_setting(&state.pool, "portal_subtitle")
+            .await
+            .unwrap_or_default(),
+    );
+    let color = escape_html(
+        &get_setting(&state.pool, "primary_color")
+            .await
+            .unwrap_or_else(|| "#1d4ed8".into()),
+    );
+    let theme = get_setting(&state.pool, "portal_theme")
+        .await
+        .unwrap_or_else(|| "bowiz".into());
+    let rgpd = escape_html(
+        &get_setting(&state.pool, "rgpd_notice")
+            .await
+            .unwrap_or_default(),
+    );
     let vars = theme_css(&theme, &color);
 
     let err_html = error_msg
-        .map(|e| format!("<div class=\"err\" role=\"alert\" aria-live=\"polite\">{}</div>", escape_html(e)))
+        .map(|e| {
+            format!(
+                "<div class=\"err\" role=\"alert\" aria-live=\"polite\">{}</div>",
+                escape_html(e)
+            )
+        })
         .unwrap_or_default();
 
     let html = format!(
@@ -193,6 +219,7 @@ async fn authorize_guest(
 ) -> Response {
     let ip = client_ip(&headers, addr);
     if !state.portal_limiter.check(&ip) {
+        state.metrics.portal_auth_rate_limited();
         warn!(ip = %ip, "Trop de tentatives d'authentification, requête rejetée");
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -205,10 +232,28 @@ async fn authorize_guest(
     let redir = form.redirect_url.clone().unwrap_or_default();
 
     if form.consent.as_deref() != Some("on") {
-        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Vous devez accepter les conditions RGPD.")).await.into_response();
+        return render_page(
+            &state,
+            &site,
+            &form.client_mac,
+            &ap,
+            &redir,
+            Some("Vous devez accepter les conditions RGPD."),
+        )
+        .await
+        .into_response();
     }
     if !is_valid_mac(&form.client_mac) {
-        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Adresse MAC client invalide.")).await.into_response();
+        return render_page(
+            &state,
+            &site,
+            &form.client_mac,
+            &ap,
+            &redir,
+            Some("Adresse MAC client invalide."),
+        )
+        .await
+        .into_response();
     }
 
     let mut grant: Option<AuthGrant> = None;
@@ -264,8 +309,18 @@ async fn authorize_guest(
     }
 
     let Some(grant) = grant else {
+        state.metrics.portal_auth_failed();
         warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
-        return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Code ou mot de passe invalide.")).await.into_response();
+        return render_page(
+            &state,
+            &site,
+            &form.client_mac,
+            &ap,
+            &redir,
+            Some("Code ou mot de passe invalide."),
+        )
+        .await
+        .into_response();
     };
 
     if let Some(driver) = &state.driver {
@@ -276,7 +331,16 @@ async fn authorize_guest(
         };
         if let Err(e) = driver.authorize(&req, &grant).await {
             warn!(error = %e, mac = %form.client_mac, "Erreur autorisation contrôleur Wi-Fi");
-            return render_page(&state, &site, &form.client_mac, &ap, &redir, Some("Erreur temporaire du contrôleur Wi-Fi.")).await.into_response();
+            return render_page(
+                &state,
+                &site,
+                &form.client_mac,
+                &ap,
+                &redir,
+                Some("Erreur temporaire du contrôleur Wi-Fi."),
+            )
+            .await
+            .into_response();
         }
     } else {
         warn!(mac = %form.client_mac, "Mode DRY-RUN (UNIFI_URL non configuré) : session validée localement");
@@ -284,7 +348,7 @@ async fn authorize_guest(
 
     let now = now_ts();
     let expires = now + (grant.duration_minutes as i64 * 60);
-    let _ = sqlx::query(
+    if let Err(e) = sqlx::query(
         "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
          VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1', ?)",
     )
@@ -296,8 +360,12 @@ async fn authorize_guest(
     .bind(expires)
     .bind(&site)
     .execute(&state.pool)
-    .await;
+    .await
+    {
+        error!(error = %e, mac = %form.client_mac, "Échec de la persistance de la session");
+    }
 
+    state.metrics.portal_auth_ok();
     info!(mac = %form.client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
 
     if is_redirect_allowed(&redir, &state.config.allowed_redirect_hosts) {
@@ -324,8 +392,14 @@ mod tests {
 
     #[test]
     fn test_redirect_host() {
-        assert_eq!(redirect_host("https://Example.com/path?x=1"), Some("example.com".into()));
-        assert_eq!(redirect_host("http://evil.com:8080@good.com/"), Some("good.com".into()));
+        assert_eq!(
+            redirect_host("https://Example.com/path?x=1"),
+            Some("example.com".into())
+        );
+        assert_eq!(
+            redirect_host("http://evil.com:8080@good.com/"),
+            Some("good.com".into())
+        );
         assert_eq!(redirect_host("https://good.com"), Some("good.com".into()));
         assert_eq!(redirect_host("/relative/path"), None);
         assert_eq!(redirect_host("javascript:alert(1)"), None);
@@ -339,7 +413,10 @@ mod tests {
         assert!(is_redirect_allowed("http://EXAMPLE.com/a", &allowed));
         assert!(is_redirect_allowed("https://wifi.monsite.fr", &allowed));
         assert!(!is_redirect_allowed("https://evil.com/a", &allowed));
-        assert!(!is_redirect_allowed("https://sub.example.com.evil.com/", &allowed));
+        assert!(!is_redirect_allowed(
+            "https://sub.example.com.evil.com/",
+            &allowed
+        ));
         assert!(!is_redirect_allowed("/local", &allowed));
     }
 }

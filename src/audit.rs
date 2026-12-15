@@ -6,7 +6,10 @@ const FACILITY_USER: u8 = 1;
 const SEVERITY_INFO: u8 = 6;
 
 fn sanitize(value: &str) -> String {
-    let cleaned: String = value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     cleaned.chars().take(512).collect()
 }
 
