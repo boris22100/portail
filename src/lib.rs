@@ -17,5 +17,6 @@ pub struct AppState {
     pub config: config::AppConfig,
     pub driver: Option<Arc<dyn drivers::CaptiveDriver>>,
     pub driver_health: Arc<std::sync::Mutex<notify::DriverHealth>>,
+    pub syslog: Option<audit::SyslogConfig>,
     pub metrics: metrics::Metrics,
 }

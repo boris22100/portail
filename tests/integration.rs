@@ -49,6 +49,7 @@ async fn setup() -> TestApp {
         driver_health: Arc::new(std::sync::Mutex::new(
             captive_portal::notify::DriverHealth::default(),
         )),
+        syslog: None,
         metrics: Metrics::default(),
     });
     TestApp {

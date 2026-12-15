@@ -548,7 +548,7 @@ async fn login_submit(
     let Some((password_hash, _role, totp_secret)) = user_row else {
         log_event(
             &state.pool,
-            state.config.syslog_host.as_deref(),
+            state.syslog.as_ref(),
             &form.username,
             "login_failed",
             &format!("ip={ip} inconnu"),
@@ -564,7 +564,7 @@ async fn login_submit(
     if !verify_password(&form.password, &password_hash) {
         log_event(
             &state.pool,
-            state.config.syslog_host.as_deref(),
+            state.syslog.as_ref(),
             &form.username,
             "login_failed",
             &format!("ip={ip} mot_de_passe"),
@@ -591,7 +591,7 @@ async fn login_submit(
         if !verify_totp(&secret, code, now_ts()) {
             log_event(
                 &state.pool,
-                state.config.syslog_host.as_deref(),
+                state.syslog.as_ref(),
                 &form.username,
                 "login_failed",
                 &format!("ip={ip} totp"),
@@ -626,7 +626,7 @@ async fn login_submit(
     state.metrics.admin_login_ok();
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &form.username,
         "login",
         &format!("ip={ip}"),
@@ -661,7 +661,7 @@ async fn logout(
     remove_session(&state.pool, &state.config.master_key, &token).await;
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &state.config.admin_user,
         "logout",
         "",
@@ -1089,7 +1089,7 @@ async fn delete_voucher(
             let prefix: String = form.code_hash.chars().take(4).collect();
             log_event(
                 &state.pool,
-                state.config.syslog_host.as_deref(),
+                state.syslog.as_ref(),
                 &state.config.admin_user,
                 "voucher_deleted",
                 &format!("prefix={prefix}"),
@@ -1230,7 +1230,7 @@ async fn revoke_session(
 
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &state.config.admin_user,
         "session_revoked",
         &format!("mac={mac} site={site}"),
@@ -1338,7 +1338,7 @@ async fn delete_guest_data(
         Ok(r) => {
             log_event(
                 &state.pool,
-                state.config.syslog_host.as_deref(),
+                state.syslog.as_ref(),
                 &state.config.admin_user,
                 "gdpr_delete",
                 &format!("mac={} sessions={}", form.mac, r.rows_affected()),
@@ -1425,7 +1425,7 @@ async fn save_settings(
     }
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &state.config.admin_user,
         "settings_updated",
         "",
@@ -1485,7 +1485,7 @@ async fn create_voucher(
 
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &state.config.admin_user,
         "voucher_created",
         &format!(
@@ -1821,7 +1821,7 @@ async fn add_user(
     }
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &session.username,
         "user_created",
         &format!("cible={} role={}", form.username, form.role),
@@ -1880,7 +1880,7 @@ async fn delete_user(
     revoke_user_sessions(&state.pool, &form.username).await;
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &session.username,
         "user_deleted",
         &format!("cible={}", form.username),
@@ -1955,7 +1955,7 @@ async fn change_own_password(
     revoke_user_sessions(&state.pool, &session.username).await;
     log_event(
         &state.pool,
-        state.config.syslog_host.as_deref(),
+        state.syslog.as_ref(),
         &session.username,
         "password_changed",
         "",
@@ -2005,7 +2005,7 @@ async fn toggle_totp(
             revoke_user_sessions(&state.pool, &form.username).await;
             log_event(
                 &state.pool,
-                state.config.syslog_host.as_deref(),
+                state.syslog.as_ref(),
                 &session.username,
                 "totp_disabled",
                 &format!("cible={}", form.username),
@@ -2059,7 +2059,7 @@ async fn toggle_totp(
             revoke_user_sessions(&state.pool, &form.username).await;
             log_event(
                 &state.pool,
-                state.config.syslog_host.as_deref(),
+                state.syslog.as_ref(),
                 &session.username,
                 "totp_enabled",
                 &format!("cible={}", form.username),

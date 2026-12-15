@@ -125,11 +125,23 @@ async fn main() -> Result<()> {
         info!("File de reprise des autorisations activée (contrôleur UniFi)");
     }
 
+    let syslog = captive_portal::audit::SyslogConfig::from_env();
+    if let Some(sl) = &syslog {
+        info!(
+            host = %sl.host,
+            proto = if sl.proto == captive_portal::audit::SyslogProto::Tcp { "tcp" } else { "udp" },
+            format = if sl.format == captive_portal::audit::SyslogFormat::Rfc5424 { "rfc5424" } else { "rfc3164" },
+            tls = sl.tls,
+            "Export syslog configuré"
+        );
+    }
+
     let state = Arc::new(AppState {
         pool,
         config: cfg.clone(),
         driver,
         driver_health,
+        syslog,
         metrics: Metrics::default(),
     });
 
