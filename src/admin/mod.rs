@@ -275,6 +275,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/users/totp", post(toggle_totp))
         .route("/metrics", get(metrics_endpoint))
         .route("/version", get(version_endpoint))
+        .route("/healthz", get(healthz))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
@@ -2135,6 +2136,58 @@ async fn totp_setup_page(
         csrf = session.csrf,
     );
     Html(html).into_response()
+}
+
+/// Sondage de santé pour l'orchestrateur / load balancer (sans authentification).
+/// 200 si la base répond ; statut `degraded` si le contrôleur Wi-Fi est en échec.
+async fn healthz(State(state): State<Arc<AppState>>) -> Response {
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .is_ok();
+    let (has_driver, degraded) = {
+        let h = state
+            .driver_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (state.driver.is_some(), h.degraded())
+    };
+    let pending: i64 = if db_ok {
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?")
+            .bind(now_ts())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let status = if !db_ok {
+        "error"
+    } else if degraded {
+        "degraded"
+    } else {
+        "ok"
+    };
+    let body = serde_json::json!({
+        "status": status,
+        "db": db_ok,
+        "driver": { "configured": has_driver, "degraded": degraded },
+        "pending_authorizations": pending
+    })
+    .to_string();
+    let code = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        )],
+        (code, body),
+    )
+        .into_response()
 }
 
 async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
