@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub audit_retention_sec: i64,
     pub allowed_redirect_hosts: Vec<String>,
     pub syslog_host: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_token: Option<String>,
 }
 
 impl AppConfig {
@@ -86,6 +88,8 @@ impl AppConfig {
                 })
                 .collect(),
             syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
+            webhook_url: env::var("WEBHOOK_URL").ok().filter(|s| !s.is_empty()),
+            webhook_token: env::var("WEBHOOK_TOKEN").ok().filter(|s| !s.is_empty()),
         })
     }
 }

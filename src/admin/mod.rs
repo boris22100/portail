@@ -500,20 +500,28 @@ async fn login_submit(
     Form(form): Form<LoginForm>,
 ) -> Response {
     let ip = client_ip(&headers, addr);
-    if !crate::db::check_rate_limit(
+    let hits = crate::db::rate_limit_hit(
         &state.pool,
         "admin-login",
         &ip,
-        10,
         crate::db::RATE_LIMIT_WINDOW_SEC,
     )
-    .await
-    {
+    .await;
+    if hits > 10 {
         return html_error(
             StatusCode::TOO_MANY_REQUESTS,
             "Trop de tentatives",
             "Réessayez dans une minute.",
         );
+    }
+    if hits == 6 {
+        crate::notify::send_webhook(
+            state.config.webhook_url.as_deref(),
+            state.config.webhook_token.as_deref(),
+            "login_failed_burst",
+            serde_json::json!({"ip": ip}),
+        )
+        .await;
     }
     let Some(csrf_cookie) = get_cookie(&headers, "login_csrf") else {
         return html_error(
@@ -710,6 +718,30 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             .await
             .unwrap_or(0);
 
+    let driver_degraded = {
+        let h = state
+            .driver_health
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        h.degraded()
+    };
+    let driver_status = match (&state.driver, driver_degraded) {
+        (None, _) => "Mode DRY-RUN (contrôleur non configuré)".to_string(),
+        (Some(_), false) => "Contrôleur Wi-Fi : <strong>opérationnel</strong>".to_string(),
+        (Some(_), true) => {
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?",
+            )
+            .bind(now_ts())
+            .fetch_one(&state.pool)
+            .await
+            .unwrap_or(0);
+            format!(
+                "Contrôleur Wi-Fi : <strong>en échec</strong> — {pending} autorisation(s) en attente de reprise automatique"
+            )
+        }
+    };
+
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="fr">
@@ -723,6 +755,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     {nav}
     <h1>Administration BoWiz Portail</h1>
     <p>Sessions actives : <strong>{active_sessions}</strong></p>
+    <p>{driver_status}</p>
 
     <section>
       <h2>Générer un Bon (Voucher)</h2>
@@ -777,6 +810,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 </html>"#,
         nav = nav_html(&session.role),
         session_csrf = session.csrf,
+        driver_status = driver_status,
     );
     Html(html).into_response()
 }

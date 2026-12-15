@@ -319,6 +319,24 @@ async fn authorize_guest(
     let Some(grant) = grant else {
         state.metrics.portal_auth_failed();
         warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
+        let exhausted: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM vouchers WHERE code_hash = ? AND used_count >= max_devices",
+        )
+        .bind(&v_hash)
+        .fetch_optional(&state.pool)
+        .await
+        .unwrap_or(None);
+        if exhausted.is_some()
+            && crate::db::rate_limit_hit(&state.pool, "notify-voucher", "exhausted", 300).await == 1
+        {
+            crate::notify::send_webhook(
+                state.config.webhook_url.as_deref(),
+                state.config.webhook_token.as_deref(),
+                "voucher_exhausted",
+                serde_json::json!({"prefix": &v_hash[..4.min(v_hash.len())]}),
+            )
+            .await;
+        }
         return render_page(
             &state,
             &site,
@@ -338,17 +356,34 @@ async fn authorize_guest(
             site: site.clone(),
         };
         if let Err(e) = driver.authorize(&req, &grant).await {
-            warn!(error = %e, mac = %form.client_mac, "Erreur autorisation contrôleur Wi-Fi");
+            let msg = e.to_string();
+            warn!(error = %msg, mac = %form.client_mac, "Erreur autorisation contrôleur Wi-Fi : passage en mode dégradé");
+            if let Ok(mut h) = state.driver_health.lock() {
+                h.record_failure(&msg);
+            }
+            crate::notify::send_webhook(
+                state.config.webhook_url.as_deref(),
+                state.config.webhook_token.as_deref(),
+                "driver_error",
+                serde_json::json!({"mac": form.client_mac, "site": site, "erreur": msg}),
+            )
+            .await;
+            let expires_at = now_ts() + (grant.duration_minutes as i64 * 60);
+            crate::notify::enqueue_pending_authorization(&state.pool, &req, &grant, expires_at)
+                .await;
             return render_page(
                 &state,
                 &site,
                 &form.client_mac,
                 &ap,
                 &redir,
-                Some("Erreur temporaire du contrôleur Wi-Fi."),
+                Some("Le contrôleur Wi-Fi est momentanément indisponible : votre connexion est enregistrée et sera activée automatiquement dès son retour."),
             )
             .await
             .into_response();
+        }
+        if let Ok(mut h) = state.driver_health.lock() {
+            h.record_ok();
         }
     } else {
         warn!(mac = %form.client_mac, "Mode DRY-RUN (UNIFI_URL non configuré) : session validée localement");

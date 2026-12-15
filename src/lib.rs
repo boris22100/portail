@@ -5,6 +5,7 @@ pub mod crypto;
 pub mod db;
 pub mod drivers;
 pub mod metrics;
+pub mod notify;
 pub mod portal;
 pub mod ratelimit;
 
@@ -15,5 +16,6 @@ pub struct AppState {
     pub pool: SqlitePool,
     pub config: config::AppConfig,
     pub driver: Option<Arc<dyn drivers::CaptiveDriver>>,
+    pub driver_health: Arc<std::sync::Mutex<notify::DriverHealth>>,
     pub metrics: metrics::Metrics,
 }

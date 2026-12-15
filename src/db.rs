@@ -166,6 +166,20 @@ pub fn spawn_gdpr_purge_task(pool: SqlitePool, retention_extra_sec: i64, audit_r
                 Err(e) => error!(error = %e, "Échec de la purge des sessions admin"),
                 _ => {}
             }
+            match sqlx::query("DELETE FROM pending_authorizations WHERE expires_at < ?")
+                .bind(now_ts() - 86400)
+                .execute(&pool)
+                .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des autorisations en attente effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge des autorisations en attente"),
+                _ => {}
+            }
             match sqlx::query("DELETE FROM rate_limit WHERE window_start < ?")
                 .bind(now_ts() / RATE_LIMIT_WINDOW_SEC - 2)
                 .execute(&pool)
@@ -190,13 +204,13 @@ pub const RATE_LIMIT_WINDOW_SEC: i64 = 60;
 /// Vérification du rate limiting en base, fenêtre fixe de `window_sec` secondes.
 /// Retourne false si la limite `max` est dépassée pour (namespace, identity).
 /// Échoue ouvert en cas d'erreur de base de données.
-pub async fn check_rate_limit(
+/// Incrémente le compteur et retourne sa valeur dans la fenêtre courante
+pub async fn rate_limit_hit(
     pool: &SqlitePool,
     namespace: &str,
     identity: &str,
-    max: u32,
     window_sec: i64,
-) -> bool {
+) -> i64 {
     let now = now_ts();
     let window_start = now.div_euclid(window_sec);
     let key = format!("{namespace}:{identity}");
@@ -211,12 +225,22 @@ pub async fn check_rate_limit(
     .await
     .ok();
     match count {
-        Some(c) => c <= max as i64,
+        Some(c) => c,
         None => {
             error!(key = %key, "Rate limiting indisponible : échec ouvert");
-            true
+            0
         }
     }
+}
+
+pub async fn check_rate_limit(
+    pool: &SqlitePool,
+    namespace: &str,
+    identity: &str,
+    max: u32,
+    window_sec: i64,
+) -> bool {
+    rate_limit_hit(pool, namespace, identity, window_sec).await <= max as i64
 }
 
 #[cfg(test)]

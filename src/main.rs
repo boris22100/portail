@@ -111,10 +111,25 @@ async fn main() -> Result<()> {
         }
     };
 
+    let driver_health = Arc::new(std::sync::Mutex::new(
+        captive_portal::notify::DriverHealth::default(),
+    ));
+    if let Some(drv) = &driver {
+        captive_portal::notify::spawn_driver_retry_task(
+            pool.clone(),
+            drv.clone(),
+            driver_health.clone(),
+            cfg.webhook_url.clone(),
+            cfg.webhook_token.clone(),
+        );
+        info!("File de reprise des autorisations activée (contrôleur UniFi)");
+    }
+
     let state = Arc::new(AppState {
         pool,
         config: cfg.clone(),
         driver,
+        driver_health,
         metrics: Metrics::default(),
     });
 

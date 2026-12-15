@@ -30,6 +30,8 @@ fn test_config(master_key: [u8; 32]) -> AppConfig {
         audit_retention_sec: 365 * 86400,
         allowed_redirect_hosts: vec!["monsite.fr".into()],
         syslog_host: None,
+        webhook_url: None,
+        webhook_token: None,
     }
 }
 
@@ -44,6 +46,9 @@ async fn setup() -> TestApp {
         pool,
         config,
         driver: None,
+        driver_health: Arc::new(std::sync::Mutex::new(
+            captive_portal::notify::DriverHealth::default(),
+        )),
         metrics: Metrics::default(),
     });
     TestApp {
