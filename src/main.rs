@@ -1,7 +1,7 @@
+use crate::db::DbPool;
 use anyhow::Result;
 use captive_portal::drivers::{unifi::UnifiDriver, CaptiveDriver};
 use captive_portal::{admin, config::AppConfig, db, metrics::Metrics, AppState};
-use sqlx::SqlitePool;
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -9,7 +9,7 @@ use tracing::{error, info, warn};
 /// Résout un identifiant UniFi : la variable d'environnement est prioritaire et
 /// persistée chiffrée en base ; sinon lecture déchiffrée depuis la base.
 async fn resolve_credential(
-    pool: &SqlitePool,
+    pool: &DbPool,
     key: &str,
     env_var: &str,
     env_value: Option<&String>,
@@ -54,7 +54,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = AppConfig::from_env()?;
-    let pool = db::init_db(&cfg.db_path).await?;
+    let pool = match cfg.db_backend.as_str() {
+        "postgres" => match &cfg.database_url {
+            Some(url) => db::init_db_from_url(url).await?,
+            None => anyhow::bail!(
+                "DB_BACKEND=postgres exige DATABASE_URL (postgresql://…). Exemple : postgresql://portail:motdepasse@localhost:5432/portail"
+            ),
+        },
+        _ => db::init_db(&cfg.db_path).await?,
+    };
+    admin::ensure_bootstrap_admin(&pool, &cfg.admin_user, &cfg.admin_password).await?;
     db::spawn_gdpr_purge_task(
         pool.clone(),
         cfg.gdpr_retention_extra_sec,
@@ -110,10 +119,37 @@ async fn main() -> Result<()> {
         }
     };
 
+    let driver_health = Arc::new(std::sync::Mutex::new(
+        captive_portal::notify::DriverHealth::default(),
+    ));
+    if let Some(drv) = &driver {
+        captive_portal::notify::spawn_driver_retry_task(
+            pool.clone(),
+            drv.clone(),
+            driver_health.clone(),
+            cfg.webhook_url.clone(),
+            cfg.webhook_token.clone(),
+        );
+        info!("File de reprise des autorisations activée (contrôleur UniFi)");
+    }
+
+    let syslog = captive_portal::audit::SyslogConfig::from_env();
+    if let Some(sl) = &syslog {
+        info!(
+            host = %sl.host,
+            proto = if sl.proto == captive_portal::audit::SyslogProto::Tcp { "tcp" } else { "udp" },
+            format = if sl.format == captive_portal::audit::SyslogFormat::Rfc5424 { "rfc5424" } else { "rfc3164" },
+            tls = sl.tls,
+            "Export syslog configuré"
+        );
+    }
+
     let state = Arc::new(AppState {
         pool,
         config: cfg.clone(),
         driver,
+        driver_health,
+        syslog,
         metrics: Metrics::default(),
     });
 

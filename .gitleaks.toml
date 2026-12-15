@@ -1,0 +1,8 @@
+# Configuration gitleaks : règles par défaut + liste blanche des identifiants de test.
+# Les mots de passe des tests d'intégration sont des valeurs factices, jamais de vrais secrets.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Identifiants factices des tests d'intégration"
+paths = ['''tests/integration\.rs''']

@@ -16,6 +16,8 @@ struct TestApp {
 fn test_config(master_key: [u8; 32]) -> AppConfig {
     AppConfig {
         db_path: String::new(),
+        db_backend: "sqlite".into(),
+        database_url: None,
         portal_listen: "127.0.0.1:0".into(),
         admin_listen: "127.0.0.1:0".into(),
         master_key,
@@ -30,6 +32,8 @@ fn test_config(master_key: [u8; 32]) -> AppConfig {
         audit_retention_sec: 365 * 86400,
         allowed_redirect_hosts: vec!["monsite.fr".into()],
         syslog_host: None,
+        webhook_url: None,
+        webhook_token: None,
     }
 }
 
@@ -37,10 +41,17 @@ async fn setup() -> TestApp {
     let db_path = std::env::temp_dir().join(format!("portail-test-{}.db", uuid::Uuid::new_v4()));
     let pool = db::init_db(db_path.to_str().unwrap()).await.unwrap();
     let config = test_config([7u8; 32]);
+    admin::ensure_bootstrap_admin(&pool, &config.admin_user, &config.admin_password)
+        .await
+        .unwrap();
     let state = Arc::new(AppState {
         pool,
         config,
         driver: None,
+        driver_health: Arc::new(std::sync::Mutex::new(
+            captive_portal::notify::DriverHealth::default(),
+        )),
+        syslog: None,
         metrics: Metrics::default(),
     });
     TestApp {
@@ -298,7 +309,7 @@ async fn portal_rejects_missing_consent_and_bad_mac() {
         .await
         .unwrap();
     let page = body_text(resp.into_body()).await;
-    assert!(page.contains("conditions RGPD"));
+    assert!(page.contains("mention de confidentialité"));
 
     let resp = app
         .portal
@@ -338,4 +349,178 @@ async fn admin_pages_require_auth() {
     assert_eq!(resp.status(), StatusCode::OK);
     let text = body_text(resp.into_body()).await;
     assert!(text.contains("version"));
+}
+
+async fn login(app: &TestApp, username: &str, password: &str) -> String {
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username={username}&password={password}&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    cookie_value(resp.headers(), "admin_session").unwrap()
+}
+
+async fn dashboard_csrf(app: &TestApp, cookie: &str) -> String {
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(cookie)))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    page.split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn observer_cannot_write() {
+    let app = setup().await;
+    sqlx::query(
+        "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES ('obs', ?, 'observer', 0)",
+    )
+    .bind(captive_portal::crypto::hash_password("mot-de-passe-observateur").unwrap())
+    .execute(&app.state.pool)
+    .await
+    .unwrap();
+
+    let cookie = login(&app, "obs", "mot-de-passe-observateur").await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/vouchers", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/users", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/vouchers",
+            Some(&cookie),
+            "_csrf=impossible-d-obtenir-un-csrf-ici&duration_minutes=60&max_devices=1",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn password_change_revokes_sessions() {
+    let app = setup().await;
+    let cookie = login(&app, "admin", "mot-de-passe-de-test-solide").await;
+    let csrf = dashboard_csrf(&app, &cookie).await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/users/password",
+            Some(&cookie),
+            &format!(
+                "_csrf={csrf}&current_password=mot-de-passe-de-test-solide&new_password=nouvelle-passephrase-tout-aussi-solide"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers().get("location").unwrap(), "/login");
+}
+
+#[tokio::test]
+async fn login_with_totp_required() {
+    let app = setup().await;
+    let secret = captive_portal::crypto::generate_totp_secret();
+    sqlx::query("UPDATE admin_users SET totp_secret = ? WHERE username = 'admin'")
+        .bind(captive_portal::crypto::encrypt_secret(&secret, &[7u8; 32]).unwrap())
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let code = captive_portal::crypto::totp_at(&secret, db::now_ts()).unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!(
+                "username=admin&password=mot-de-passe-de-test-solide&totp_code={code}&_csrf={csrf}"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert!(cookie_value(resp.headers(), "admin_session").is_some());
 }

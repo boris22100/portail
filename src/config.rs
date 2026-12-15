@@ -4,6 +4,8 @@ use std::{env, fs};
 #[derive(Clone)]
 pub struct AppConfig {
     pub db_path: String,
+    pub db_backend: String,
+    pub database_url: Option<String>,
     pub portal_listen: String,
     pub admin_listen: String,
     pub master_key: [u8; 32],
@@ -18,6 +20,8 @@ pub struct AppConfig {
     pub audit_retention_sec: i64,
     pub allowed_redirect_hosts: Vec<String>,
     pub syslog_host: Option<String>,
+    pub webhook_url: Option<String>,
+    pub webhook_token: Option<String>,
 }
 
 impl AppConfig {
@@ -50,6 +54,14 @@ impl AppConfig {
 
         Ok(Self {
             db_path: env::var("DB_PATH").unwrap_or_else(|_| "data/portal.db".into()),
+            db_backend: {
+                let backend = env::var("DB_BACKEND").unwrap_or_else(|_| "sqlite".into());
+                if backend != "sqlite" && backend != "postgres" {
+                    anyhow::bail!("DB_BACKEND doit valoir 'sqlite' ou 'postgres', pas '{backend}'");
+                }
+                backend
+            },
+            database_url: env::var("DATABASE_URL").ok().filter(|s| !s.is_empty()),
             portal_listen: env::var("PORTAL_LISTEN").unwrap_or_else(|_| "0.0.0.0:8080".into()),
             admin_listen: env::var("ADMIN_LISTEN").unwrap_or_else(|_| "0.0.0.0:8081".into()),
             master_key,
@@ -86,6 +98,8 @@ impl AppConfig {
                 })
                 .collect(),
             syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
+            webhook_url: env::var("WEBHOOK_URL").ok().filter(|s| !s.is_empty()),
+            webhook_token: env::var("WEBHOOK_TOKEN").ok().filter(|s| !s.is_empty()),
         })
     }
 }
