@@ -38,14 +38,32 @@ async fn resolve_credential(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Mode healthcheck natif pour image FROM scratch
+    // Mode healthcheck natif pour image FROM scratch : le portail doit accepter
+    // des connexions et /healthz (admin) doit répondre 200 (base joignable).
     if env::args().nth(1).as_deref() == Some("healthcheck") {
-        let addr = env::var("PORTAL_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
-        let check_addr = addr.replace("0.0.0.0", "127.0.0.1");
-        if TcpStream::connect_timeout(&check_addr.parse()?, Duration::from_secs(2)).is_ok() {
-            process::exit(0);
+        let portal = env::var("PORTAL_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
+        let admin = env::var("ADMIN_LISTEN").unwrap_or_else(|_| "127.0.0.1:8081".into());
+        let portal_addr = portal.replace("0.0.0.0", "127.0.0.1");
+        if TcpStream::connect_timeout(&portal_addr.parse()?, Duration::from_secs(2)).is_err() {
+            process::exit(1);
         }
-        process::exit(1);
+        let admin_addr = admin.replace("0.0.0.0", "127.0.0.1");
+        let Ok(mut stream) =
+            TcpStream::connect_timeout(&admin_addr.parse()?, Duration::from_secs(2))
+        else {
+            process::exit(1);
+        };
+        use std::io::{Read, Write};
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let ok = (|| -> std::io::Result<bool> {
+            stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+            let mut buf = [0u8; 128];
+            let n = stream.read(&mut buf)?;
+            let status = String::from_utf8_lossy(&buf[..n]);
+            Ok(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200"))
+        })()
+        .unwrap_or(false);
+        process::exit(if ok { 0 } else { 1 });
     }
 
     tracing_subscriber::fmt()

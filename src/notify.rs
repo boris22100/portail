@@ -128,15 +128,40 @@ pub fn spawn_driver_retry_task(
                 Option<i64>,
                 i64,
             );
-            let rows: Vec<PendingRow> = sqlx::query_as(
-                    crate::db::q("SELECT id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at
-                     FROM pending_authorizations WHERE expires_at > ? ORDER BY created_at LIMIT 20"),
-                )
-                .bind(now_ts())
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default();
-            for (id, mac, ap, site, dur, up, down, quota, _expires_at) in rows {
+            for _ in 0..20 {
+                let claim_sql = if crate::db::on_postgres() {
+                    crate::db::q_dyn(
+                        "UPDATE pending_authorizations SET claimed_at = ?
+                         WHERE id = (
+                           SELECT id FROM pending_authorizations
+                           WHERE expires_at > ? AND (claimed_at IS NULL OR claimed_at < ? - 120)
+                           ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED
+                         )
+                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at"
+                            .to_string(),
+                    )
+                } else {
+                    crate::db::q_dyn(
+                        "UPDATE pending_authorizations SET claimed_at = ?
+                         WHERE id = (
+                           SELECT id FROM pending_authorizations
+                           WHERE expires_at > ? AND (claimed_at IS NULL OR claimed_at < ? - 120)
+                           ORDER BY created_at LIMIT 1
+                         )
+                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at"
+                            .to_string(),
+                    )
+                };
+                let row: Option<PendingRow> = sqlx::query_as(claim_sql)
+                    .bind(now_ts())
+                    .bind(now_ts())
+                    .bind(now_ts())
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap_or(None);
+                let Some((id, mac, ap, site, dur, up, down, quota, _expires_at)) = row else {
+                    break;
+                };
                 let req = GuestRequest {
                     client_mac: mac.clone(),
                     ap_mac: ap,
@@ -174,7 +199,7 @@ pub fn spawn_driver_retry_task(
                             h.record_failure(&msg);
                         }
                         let _ = sqlx::query(
-                            crate::db::q("UPDATE pending_authorizations SET attempts = attempts + 1 WHERE id = ?"),
+                            crate::db::q("UPDATE pending_authorizations SET attempts = attempts + 1, claimed_at = NULL WHERE id = ?"),
                         )
                         .bind(id)
                         .execute(&pool)
