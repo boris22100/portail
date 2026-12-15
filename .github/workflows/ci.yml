@@ -154,7 +154,7 @@ jobs:
             "chromeLaunchConfig": {"args": ["--no-sandbox", "--disable-setuid-sandbox"]}
           }
           EOF
-          for page in / /vouchers /sessions /privacy /audit /login; do
+          for page in / /vouchers /sessions /privacy /audit /users /login; do
             npx --yes pa11y --config /tmp/pa11y-admin.json --standard WCAG2AA \
               "http://127.0.0.1:8081$page"
           done

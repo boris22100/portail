@@ -6,9 +6,12 @@ Serveur de portail captif externe ultra-léger écrit en **Rust**, conçu pour l
 
 ## Fonctionnalités
 
-- **Portail invité personnalisable** : titre, sous-titre, couleur principale, mention RGPD et 3 thèmes intégrés (**BoWiz**, **Clair**, **Sombre**).
+- **Portail invité personnalisable** : titre, sous-titre, couleur principale, mention RGPD et 3 thèmes intégrés (**BoWiz**, **Clair**, **Sombre**). Page de connexion **bilingue** (`PORTAL_LANGS=fr,en` : sélecteur sur le portail, l'administration reste 100 % française).
 - **Méthodes d'authentification** : mot de passe partagé (hashé Argon2id) et bons d'accès / vouchers (durée, nombre d'appareils max, quotas).
 - **Architecture isolée** : port public (`:8080`) séparé de l'interface d'administration (`:8081`).
+- **Comptes administrateurs multiples** : rôles `admin` / `observateur` (lecture seule), **2FA TOTP** (RFC 6238) par compte, révocation immédiate des sessions au changement de mot de passe.
+- **Résilience** : si le contrôleur UniFi est injoignable, les autorisations sont mises en file d'attente et rejeuées automatiquement (mode dégradé affiché au client), avec **webhooks d'alerte** (`WEBHOOK_URL`) sur erreur driver, voucher épuisé et rafale d'échecs de connexion.
+- **Backend de données au choix** : SQLite (défaut) ou **PostgreSQL** (`DB_BACKEND=postgres` + `DATABASE_URL`) pour les déploiements multi-réplicas.
 - **RGPD *Privacy by Design*** : zéro dépendance externe (aucun CDN, aucune police tierce), minimisation des données (MAC + horodatage uniquement) et purge automatique des sessions expirées.
 - **Accessibilité** : conforme **WCAG 2.1 AA** (vérifié en CI via `pa11y`).
 
@@ -86,24 +89,34 @@ Une section **Données personnelles (RGPD)** permet de rechercher, exporter (CSV
 données associées à une adresse MAC (droits d'accès, de portabilité et à l'effacement).
 
 L'interface comprend aussi la **liste des vouchers** (statut, suppression), la **liste des sessions
-actives** avec révocation immédiate (déconnexion du client côté contrôleur UniFi) et un **journal
-d'audit** des actions d'administration (connexions, vouchers, effacements RGPD).
+actives** avec révocation immédiate (déconnexion du client côté contrôleur UniFi), un **journal
+d'audit** des actions d'administration (connexions, vouchers, effacements RGPD) et la **gestion des
+comptes** (`/users` : création, rôles, 2FA TOTP avec QR code `otpauth://`).
 
 Variables d'environnement complémentaires :
 
 - `ALLOWED_REDIRECT_HOSTS` : liste d'hôtes (séparés par des virgules) vers lesquels le portail
   accepte de rediriger l'invité après connexion. **Non défini = aucune redirection externe**
   (protection contre l'open redirect).
-- `SYSLOG_HOST` : `hôte:port` d'un serveur syslog (UDP, RFC 3164) recevant les événements d'audit.
+- `SYSLOG_HOST` : `hôte:port` d'un collecteur syslog recevant les événements d'audit, avec
+  `SYSLOG_PROTO` (`udp`/`tcp`), `SYSLOG_FORMAT` (`rfc3164`/`rfc5424`) et `SYSLOG_TLS`
+  (TLS via rustls, encadrement RFC 6587).
+- `WEBHOOK_URL` / `WEBHOOK_TOKEN` : webhook d'alerte (erreur du driver UniFi, voucher épuisé,
+  rafale d'échecs de connexion admin).
+- `PORTAL_LANGS` : langues activées sur la page de connexion client (ex. `fr,en` ; `fr` par défaut,
+  choix mémorisé par `?lang=` puis `Accept-Language`).
+- `DB_BACKEND` / `DATABASE_URL` : backend PostgreSQL (`DB_BACKEND=postgres`,
+  `DATABASE_URL=postgresql://…`) au lieu de SQLite. Migrations appliquées au démarrage.
 - `AUDIT_RETENTION_DAYS` : rétention du journal d'audit (purge automatique, 365 jours par défaut).
 - `GDPR_RETENTION_EXTRA_SEC` : durée de conservation supplémentaire des sessions après expiration.
 
 Les identifiants UniFi (`UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS`) sont chiffrés en base avec la clé
 maître au premier démarrage : les variables d'environnement ne sont requises qu'une fois.
 
-Supervision : `GET :8081/metrics` (format Prometheus) et `GET :8081/version`. Consultez
-[docs/OPERATIONS.md](docs/OPERATIONS.md) (sauvegarde, rotation de clé, syslog) et
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Supervision : `GET :8081/healthz` (statut global, base de données, état du contrôleur UniFi,
+profondeur de la file d'attente — 503 si la base est injoignable), `GET :8081/metrics`
+(format Prometheus) et `GET :8081/version`. Consultez [docs/OPERATIONS.md](docs/OPERATIONS.md)
+(sauvegarde SQLite/PostgreSQL, rotation de clé, syslog) et [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Configuration côté UniFi
 
