@@ -85,6 +85,18 @@ limitées en débit.
 Une section **Données personnelles (RGPD)** permet de rechercher, exporter (CSV) et effacer les
 données associées à une adresse MAC (droits d'accès, de portabilité et à l'effacement).
 
+L'interface comprend aussi la **liste des vouchers** (statut, suppression), la **liste des sessions
+actives** avec révocation immédiate (déconnexion du client côté contrôleur UniFi) et un **journal
+d'audit** des actions d'administration (connexions, vouchers, effacements RGPD).
+
+Variables d'environnement complémentaires :
+
+- `ALLOWED_REDIRECT_HOSTS` : liste d'hôtes (séparés par des virgules) vers lesquels le portail
+  accepte de rediriger l'invité après connexion. **Non défini = aucune redirection externe**
+  (protection contre l'open redirect).
+- `SYSLOG_HOST` : `hôte:port` d'un serveur syslog (UDP, RFC 3164) recevant les événements d'audit.
+- `GDPR_RETENTION_EXTRA_SEC` : durée de conservation supplémentaire des sessions après expiration.
+
 ## Configuration côté UniFi
 
 1. Dans **Settings > Insights / Hotspot Manager > Landing Page**, active **External Portal Server**.

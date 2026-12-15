@@ -15,6 +15,8 @@ pub struct AppConfig {
     pub unifi_is_os: bool,
     pub unifi_insecure_tls: bool,
     pub gdpr_retention_extra_sec: i64,
+    pub allowed_redirect_hosts: Vec<String>,
+    pub syslog_host: Option<String>,
 }
 
 impl AppConfig {
@@ -54,6 +56,14 @@ impl AppConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(3600),
+            allowed_redirect_hosts: env::var("ALLOWED_REDIRECT_HOSTS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_start_matches("http://").trim_start_matches("https://").to_ascii_lowercase())
+                .collect(),
+            syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
         })
     }
 }

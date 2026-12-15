@@ -6,6 +6,14 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 ## [Unreleased]
 
 ### Ajouté
+- **Journal d'audit** : table `audit_log`, page `/audit` (100 derniers événements) et journalisation des actions d'administration (connexions réussies/échouées, création/suppression de vouchers, révocation de session, effacement RGPD, changement de réglages). Export optionnel vers un serveur **syslog UDP** via `SYSLOG_HOST` (RFC 3164).
+- **Liste des vouchers** (`/vouchers`) : statut (actif / épuisé / expiré), suppression, et **date d'expiration** désormais paramétrable à la création (champ `datetime-local`).
+- **Liste des sessions actives** (`/sessions`) avec **révocation immédiate** : suppression de la session en base et `unauthorize-guest` côté contrôleur UniFi (nouvelle colonne `sessions.site`).
+- **Limitation de l'open redirect** : les redirections après connexion ne sont acceptées que vers les hôtes de la nouvelle variable `ALLOWED_REDIRECT_HOSTS` (aucune redirection externe si non définie).
+
+### Modifié
+- Avertissement au démarrage si `UNIFI_INSECURE_TLS` est activé.
+- Client reqwest du driver UniFi : timeout de connexion (5 s) et de requête (15 s).
 - Licence **AGPL-3.0** avec option de licence commerciale.
 - Authentification administrateur par **session cookie** (`HttpOnly`, `SameSite=Strict`) avec page de connexion, déconnexion et expiration après 8 h d'inactivité (remplace l'authentification HTTP Basic).
 - Protection **CSRF** (jeton synchronisé pour les pages authentifiées, double-submit pour la connexion) sur tous les formulaires d'administration.

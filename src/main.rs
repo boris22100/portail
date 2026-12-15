@@ -1,4 +1,5 @@
 mod admin;
+mod audit;
 mod config;
 mod crypto;
 mod db;
@@ -13,7 +14,7 @@ use ratelimit::RateLimiter;
 use sqlx::SqlitePool;
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use tracing::info;
+use tracing::{info, warn};
 
 pub struct AppState {
     pub pool: SqlitePool,
@@ -48,6 +49,12 @@ async fn main() -> Result<()> {
     let driver: Option<Arc<dyn CaptiveDriver>> = match (&cfg.unifi_url, &cfg.unifi_user, &cfg.unifi_pass) {
         (Some(url), Some(user), Some(pass)) => {
             info!(unifi_url = %url, "Driver UniFi activé");
+            if cfg.unifi_insecure_tls {
+                warn!("UNIFI_INSECURE_TLS activé : le certificat TLS du contrôleur n'est pas validé. À réserver aux environnements de test.");
+            }
+            if cfg.allowed_redirect_hosts.is_empty() {
+                info!("ALLOWED_REDIRECT_HOSTS non défini : les redirections externes après connexion seront ignorées");
+            }
             Some(Arc::new(UnifiDriver::new(
                 url.clone(),
                 user.clone(),
