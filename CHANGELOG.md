@@ -10,6 +10,10 @@ Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/)
 - **Secrets UniFi chiffrés au repos** : `UNIFI_URL`/`UNIFI_USER`/`UNIFI_PASS` sont chiffrés en base (AES-256-GCM, clé maître) au premier démarrage, puis lus déchiffrés depuis la base ; les fonctions de chiffrement ne sont plus du code mort.
 - **Supply chain CI** : actions GitHub épinglées par SHA, `cargo audit` (dépendances vulnérables), SBOM CycloneDX, signature keyless cosign de l'image publiée, `cargo test --locked` strict (suppression du fallback).
 
+### Sécurité (dépendances)
+- **sqlx 0.8 → 0.9.1** : corrige **RUSTSEC-2026-0459 / CVE-2026-119375** (`libsqlite3-sys` embarquait SQLite < 3.54.0, exposition mémoire via WAL forgé) — `libsqlite3-sys` 0.40.0 embarque SQLite corrigé.
+- **Lockfile nettoyé** : suppression de l'entrée orpheline `rsa 0.9.10` visée par **RUSTSEC-2023-0071** (Marvin Attack) — aucune dépendance réelle.
+
 ### Ajouté
 - **Métriques Prometheus** (`GET :8081/metrics` : authentifications ok/échec/rate-limit, connexions admin, sessions actives) et endpoint `GET :8081/version`.
 - **Tests d'intégration HTTP** : flux complet login → CSRF → création de voucher → autorisation portail, refus sans session, CSRF invalide, consentement et MAC invalides (6 tests).
