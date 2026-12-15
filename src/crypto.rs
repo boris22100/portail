@@ -7,6 +7,8 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
+use hmac::{Hmac, Mac};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -61,6 +63,86 @@ pub fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)
+}
+
+const BASE32_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Génère un secret TOTP encodé en base32 (20 octets d'entropie)
+pub fn generate_totp_secret() -> String {
+    let mut bytes = [0u8; 20];
+    OsRng.fill_bytes(&mut bytes);
+    base32_encode(&bytes)
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+    for chunk in data.chunks(5) {
+        let mut buf = [0u8; 5];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let value = (u64::from(buf[0]) << 32)
+            | (u64::from(buf[1]) << 24)
+            | (u64::from(buf[2]) << 16)
+            | (u64::from(buf[3]) << 8)
+            | u64::from(buf[4]);
+        let n_chars = (chunk.len() * 8).div_ceil(5);
+        for i in 0..n_chars {
+            let idx = ((value >> (35 - i * 5)) & 0x1f) as usize;
+            out.push(BASE32_ALPHABET[idx] as char);
+        }
+    }
+    out
+}
+
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = s
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '=')
+        .map(|c| c.to_ascii_uppercase() as u8)
+        .collect();
+    if clean.iter().any(|c| !BASE32_ALPHABET.contains(c)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() * 5 / 8);
+    let mut bits: u32 = 0;
+    let mut acc: u32 = 0;
+    for &c in &clean {
+        acc = (acc << 5) | BASE32_ALPHABET.iter().position(|b| *b == c)? as u32;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Code TOTP RFC 6238 (SHA-1, pas de 30 s, 6 chiffres) à l'instant `unix_ts`
+pub fn totp_at(secret_base32: &str, unix_ts: i64) -> Result<String> {
+    let secret = base32_decode(secret_base32).ok_or_else(|| anyhow!("Secret TOTP invalide"))?;
+    let counter = (unix_ts / 30) as u64;
+    let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(&secret).map_err(|e| anyhow!("HMAC: {e}"))?;
+    mac.update(&counter.to_be_bytes());
+    let digest = mac.finalize().into_bytes();
+    let offset = (digest[19] & 0x0f) as usize;
+    let code = (u32::from_be_bytes([
+        digest[offset] & 0x7f,
+        digest[offset + 1],
+        digest[offset + 2],
+        digest[offset + 3],
+    ]) % 1_000_000) as u64;
+    Ok(format!("{code:06}"))
+}
+
+/// Vérifie un code TOTP avec une tolérance de ±1 pas (30 s)
+pub fn verify_totp(secret_base32: &str, code: &str, unix_ts: i64) -> bool {
+    let code = code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    (0..=2).any(|step| {
+        totp_at(secret_base32, unix_ts - 30 + step as i64 * 30)
+            .is_ok_and(|expected| constant_time_eq(&expected, code))
+    })
 }
 
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -152,6 +234,37 @@ mod tests {
         let hash = hash_password("SuperSecret123!").expect("hash failed");
         assert!(verify_password("SuperSecret123!", &hash));
         assert!(!verify_password("WrongPass", &hash));
+    }
+
+    #[test]
+    fn test_totp_rfc6238_vector() {
+        let secret = base32_encode(b"12345678901234567890");
+        assert_eq!(totp_at(&secret, 59).unwrap(), "287082");
+        assert_eq!(totp_at(&secret, 1111111109).unwrap(), "081804");
+        assert_eq!(totp_at(&secret, 1234567890).unwrap(), "005924");
+    }
+
+    #[test]
+    fn test_totp_verify_tolerance_and_reject() {
+        let secret = base32_encode(b"12345678901234567890");
+        let now = 59_i64;
+        assert!(verify_totp(&secret, "287082", now));
+        assert!(verify_totp(
+            &secret,
+            totp_at(&secret, now - 30).unwrap().as_str(),
+            now
+        ));
+        assert!(!verify_totp(&secret, "000000", now));
+        assert!(!verify_totp(&secret, "28708", now));
+        assert!(!verify_totp(&secret, "28708a", now));
+        assert!(!verify_totp("!!!invalide!!!", "123456", now));
+    }
+
+    #[test]
+    fn test_totp_secret_roundtrip() {
+        let secret = generate_totp_secret();
+        assert!(secret.len() >= 32);
+        assert_eq!(base32_decode(&secret).unwrap().len(), 20);
     }
 
     #[test]

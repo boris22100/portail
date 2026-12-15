@@ -2,12 +2,14 @@ use crate::{
     audit::log_event,
     crypto::{
         constant_time_eq, contrast_ratio_vs_white, escape_html, generate_session_token,
-        generate_voucher_code, hash_password, hash_token, hash_voucher,
+        generate_totp_secret, generate_voucher_code, hash_password, hash_token, hash_voucher,
+        verify_password, verify_totp,
     },
     db::{get_setting, now_ts, parse_datetime_local, set_setting},
     ratelimit::client_ip,
     AppState,
 };
+use anyhow::Result;
 use axum::{
     extract::{ConnectInfo, Form, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -19,7 +21,7 @@ use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 const SESSION_TTL_SEC: i64 = 8 * 3600;
 
@@ -29,39 +31,53 @@ const SESSION_TTL_SEC: i64 = 8 * 3600;
 pub async fn create_session(
     pool: &sqlx::SqlitePool,
     master_key: &[u8; 32],
+    username: &str,
 ) -> Result<(String, String), sqlx::Error> {
     let token = generate_session_token();
     let csrf = generate_session_token();
     let now = now_ts();
     sqlx::query(
-        "INSERT INTO admin_sessions (token_hash, csrf, created_at, last_seen)
-         VALUES (?, ?, ?, ?)",
+        "INSERT INTO admin_sessions (token_hash, csrf, created_at, last_seen, username)
+         VALUES (?, ?, ?, ?, ?)",
     )
     .bind(hash_token(&token, master_key))
     .bind(&csrf)
     .bind(now)
     .bind(now)
+    .bind(username)
     .execute(pool)
     .await?;
     Ok((token, csrf))
 }
 
-/// Retourne le jeton CSRF de la session si elle est valide (TTL 8 h glissant),
+/// Session admin authentifiée : jeton CSRF, compte et rôle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdminSession {
+    pub csrf: String,
+    pub username: String,
+    pub role: String,
+}
+
+/// Retourne la session admin si le jeton est valide (TTL 8 h glissant),
 /// rafraîchit `last_seen` et purge opportunément les sessions expirées.
-pub async fn session_csrf(
+/// Une session liée à un compte supprimé est refusée.
+pub async fn session_info(
     pool: &sqlx::SqlitePool,
     master_key: &[u8; 32],
     token: &str,
-) -> Option<String> {
+) -> Option<AdminSession> {
     let token_hash = hash_token(token, master_key);
-    let row: Option<(String, i64)> =
-        sqlx::query_as("SELECT csrf, last_seen FROM admin_sessions WHERE token_hash = ?")
-            .bind(&token_hash)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
-    let (csrf, last_seen) = row?;
+    let row: Option<(String, i64, String)> = sqlx::query_as(
+        "SELECT s.csrf, s.last_seen, u.role
+         FROM admin_sessions s JOIN admin_users u ON u.username = s.username
+         WHERE s.token_hash = ?",
+    )
+    .bind(&token_hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (csrf, last_seen, role) = row?;
     if now_ts() - last_seen > SESSION_TTL_SEC {
         let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
             .bind(&token_hash)
@@ -74,13 +90,32 @@ pub async fn session_csrf(
         .bind(&token_hash)
         .execute(pool)
         .await;
-    Some(csrf)
+    let username_row: Option<(String,)> =
+        sqlx::query_as("SELECT username FROM admin_sessions WHERE token_hash = ?")
+            .bind(&token_hash)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    Some(AdminSession {
+        csrf,
+        username: username_row.map(|r| r.0).unwrap_or_default(),
+        role,
+    })
 }
 
 /// Supprime la session admin correspondant au jeton.
 pub async fn remove_session(pool: &sqlx::SqlitePool, master_key: &[u8; 32], token: &str) {
     let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
         .bind(hash_token(token, master_key))
+        .execute(pool)
+        .await;
+}
+
+/// Invalide toutes les sessions d'un compte (rotation de mot de passe, 2FA)
+pub async fn revoke_user_sessions(pool: &sqlx::SqlitePool, username: &str) {
+    let _ = sqlx::query("DELETE FROM admin_sessions WHERE username = ?")
+        .bind(username)
         .execute(pool)
         .await;
 }
@@ -136,6 +171,7 @@ pub struct DeleteMacQuery {
 pub struct LoginForm {
     pub username: String,
     pub password: String,
+    pub totp_code: Option<String>,
     pub _csrf: String,
 }
 
@@ -147,6 +183,36 @@ pub struct LogoutForm {
 #[derive(Deserialize)]
 pub struct DeleteMacForm {
     pub mac: String,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct AddUserForm {
+    pub username: String,
+    pub password: String,
+    pub role: String,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteUserForm {
+    pub username: String,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct ChangePasswordForm {
+    pub current_password: String,
+    pub new_password: String,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct TotpForm {
+    pub action: String,
+    pub username: String,
+    pub secret: Option<String>,
+    pub code: Option<String>,
     pub _csrf: String,
 }
 
@@ -202,6 +268,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/privacy", get(privacy_page))
         .route("/privacy/delete", get(confirm_delete_guest_data).post(delete_guest_data))
         .route("/audit", get(audit_page))
+        .route("/users", get(users_page))
+        .route("/users/add", post(add_user))
+        .route("/users/delete", post(delete_user))
+        .route("/users/password", post(change_own_password))
+        .route("/users/totp", post(toggle_totp))
         .route("/metrics", get(metrics_endpoint))
         .route("/version", get(version_endpoint))
         .layer(SetResponseHeaderLayer::if_not_present(
@@ -323,18 +394,31 @@ fn confirm_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html("admin"),
     );
     Html(html).into_response()
 }
 
-async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+async fn require_auth(state: &AppState, headers: &HeaderMap) -> Result<AdminSession, Response> {
     let Some(token) = get_cookie(headers, "admin_session") else {
         return Err(redirect_login());
     };
-    session_csrf(&state.pool, &state.config.master_key, &token)
+    session_info(&state.pool, &state.config.master_key, &token)
         .await
         .ok_or_else(redirect_login)
+}
+
+/// Comme `require_auth`, mais exige le rôle `admin` (écriture).
+async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AdminSession, Response> {
+    let session = require_auth(state, headers).await?;
+    if session.role != "admin" {
+        return Err(html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Cette action requiert le rôle administrateur.",
+        ));
+    }
+    Ok(session)
 }
 
 const BASE_STYLE: &str = r#"
@@ -354,13 +438,20 @@ const BASE_STYLE: &str = r#"
   .err{background:var(--err-bg);color:var(--err-text);padding:.75rem;border-radius:8px;margin-bottom:1rem;font-size:.9rem}
 "#;
 
-fn nav_html() -> &'static str {
-    "<nav><a href=\"/\">Tableau de bord</a><a href=\"/vouchers\">Vouchers</a><a href=\"/sessions\">Sessions</a><a href=\"/privacy\">RGPD</a><a href=\"/audit\">Audit</a></nav>"
+fn nav_html(role: &str) -> String {
+    let users_link = if role == "admin" {
+        "<a href=\"/users\">Utilisateurs</a>"
+    } else {
+        ""
+    };
+    format!(
+        "<nav><a href=\"/\">Tableau de bord</a><a href=\"/vouchers\">Vouchers</a><a href=\"/sessions\">Sessions</a><a href=\"/privacy\">RGPD</a><a href=\"/audit\">Audit</a>{users_link}</nav>"
+    )
 }
 
 async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let authenticated = match get_cookie(&headers, "admin_session") {
-        Some(t) => session_csrf(&state.pool, &state.config.master_key, &t)
+        Some(t) => session_info(&state.pool, &state.config.master_key, &t)
             .await
             .is_some(),
         None => false,
@@ -387,6 +478,8 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
       <input id="user" type="text" name="username" required autocomplete="username">
       <label for="pwd">Mot de passe</label>
       <input id="pwd" type="password" name="password" required autocomplete="current-password">
+      <label for="totp">Code 2FA (si activé sur votre compte)</label>
+      <input id="totp" type="text" name="totp_code" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
       <button type="submit">Se connecter</button>
     </form>
   </main>
@@ -436,15 +529,36 @@ async fn login_submit(
             "Jeton CSRF invalide : rechargez la page et réessayez.",
         );
     }
-    let user_ok = constant_time_eq(&form.username, &state.config.admin_user);
-    let pass_ok = constant_time_eq(&form.password, &state.config.admin_password);
-    if !(user_ok && pass_ok) {
+    let user_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT password_hash, role, totp_secret FROM admin_users WHERE username = ?",
+    )
+    .bind(&form.username)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
+    let Some((password_hash, _role, totp_secret)) = user_row else {
         log_event(
             &state.pool,
             state.config.syslog_host.as_deref(),
             &form.username,
             "login_failed",
-            &format!("ip={ip}"),
+            &format!("ip={ip} inconnu"),
+        )
+        .await;
+        state.metrics.admin_login_failed();
+        return html_error(
+            StatusCode::UNAUTHORIZED,
+            "Connexion refusée",
+            "Identifiants invalides.",
+        );
+    };
+    if !verify_password(&form.password, &password_hash) {
+        log_event(
+            &state.pool,
+            state.config.syslog_host.as_deref(),
+            &form.username,
+            "login_failed",
+            &format!("ip={ip} mot_de_passe"),
         )
         .await;
         state.metrics.admin_login_failed();
@@ -454,17 +568,51 @@ async fn login_submit(
             "Identifiants invalides.",
         );
     }
-    let (token, _) = match create_session(&state.pool, &state.config.master_key).await {
-        Ok(t) => t,
-        Err(e) => {
-            error!(error = %e, "Échec de création de session admin");
+    if let Some(encrypted_secret) = &totp_secret {
+        let Ok(secret) = crate::crypto::decrypt_secret(encrypted_secret, &state.config.master_key)
+        else {
+            error!("Secret TOTP illisible pour {}", form.username);
             return html_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Erreur interne",
-                "Création de session impossible.",
+                StatusCode::UNAUTHORIZED,
+                "Connexion refusée",
+                "Erreur de vérification 2FA.",
+            );
+        };
+        let code = form.totp_code.as_deref().unwrap_or("");
+        if !verify_totp(&secret, code, now_ts()) {
+            log_event(
+                &state.pool,
+                state.config.syslog_host.as_deref(),
+                &form.username,
+                "login_failed",
+                &format!("ip={ip} totp"),
+            )
+            .await;
+            state.metrics.admin_login_failed();
+            return html_error(
+                StatusCode::UNAUTHORIZED,
+                "Connexion refusée",
+                "Code 2FA invalide ou manquant.",
             );
         }
-    };
+    }
+    let _ = sqlx::query("UPDATE admin_users SET last_login = ? WHERE username = ?")
+        .bind(now_ts())
+        .bind(&form.username)
+        .execute(&state.pool)
+        .await;
+    let (token, _) =
+        match create_session(&state.pool, &state.config.master_key, &form.username).await {
+            Ok(t) => t,
+            Err(e) => {
+                error!(error = %e, "Échec de création de session admin");
+                return html_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Erreur interne",
+                    "Création de session impossible.",
+                );
+            }
+        };
     let secure = is_https(&headers);
     state.metrics.admin_login_ok();
     log_event(
@@ -491,10 +639,10 @@ async fn logout(
     let Some(token) = get_cookie(&headers, "admin_session") else {
         return redirect_login();
     };
-    let Some(csrf) = session_csrf(&state.pool, &state.config.master_key, &token).await else {
+    let Some(session) = session_info(&state.pool, &state.config.master_key, &token).await else {
         return redirect_login();
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -517,8 +665,8 @@ async fn logout(
 }
 
 async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
 
@@ -579,7 +727,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     <section>
       <h2>Générer un Bon (Voucher)</h2>
       <form method="post" action="/vouchers">
-        <input type="hidden" name="_csrf" value="{csrf}">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
         <label for="v_dur">Durée (minutes)</label>
         <input id="v_dur" type="number" name="duration_minutes" value="120" required>
         <label for="v_dev">Appareils max</label>
@@ -594,7 +742,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     <section>
       <h2>Personnalisation &amp; Mot de passe invité</h2>
       <form method="post" action="/settings">
-        <input type="hidden" name="_csrf" value="{csrf}">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
         <label for="p_title">Titre</label>
         <input id="p_title" type="text" name="portal_title" value="{title}">
         <label for="p_sub">Sous-titre</label>
@@ -620,14 +768,15 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     <section>
       <h2>Session</h2>
       <form method="post" action="/logout">
-        <input type="hidden" name="_csrf" value="{csrf}">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
         <button type="submit">Se déconnecter</button>
       </form>
     </section>
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html(&session.role),
+        session_csrf = session.csrf,
     );
     Html(html).into_response()
 }
@@ -693,9 +842,10 @@ async fn privacy_page(
     headers: HeaderMap,
     Query(q): Query<PrivacyQuery>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers).await {
-        return resp;
-    }
+    let session = match require_auth(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
 
     let mac = q.mac.as_deref().filter(|m| !m.is_empty());
     let sessions = match mac {
@@ -799,7 +949,7 @@ async fn privacy_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html(&session.role),
     );
     Html(html).into_response()
 }
@@ -809,9 +959,10 @@ async fn vouchers_page(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers).await {
-        return resp;
-    }
+    let session = match require_auth(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let page = q.page.unwrap_or(1).max(1);
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vouchers")
         .fetch_one(&state.pool)
@@ -872,7 +1023,7 @@ async fn vouchers_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html(&session.role),
         pager = pager_html("/vouchers", page, has_more),
     );
     Html(html).into_response()
@@ -883,11 +1034,11 @@ async fn delete_voucher(
     headers: HeaderMap,
     Form(form): Form<DeleteVoucherForm>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -929,9 +1080,10 @@ async fn sessions_page(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers).await {
-        return resp;
-    }
+    let session = match require_auth(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let page = q.page.unwrap_or(1).max(1);
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
         .bind(now_ts())
@@ -988,7 +1140,7 @@ async fn sessions_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html(&session.role),
         pager = pager_html("/sessions", page, has_more),
     );
     Html(html).into_response()
@@ -999,11 +1151,11 @@ async fn revoke_session(
     headers: HeaderMap,
     Form(form): Form<RevokeSessionForm>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -1057,9 +1209,10 @@ async fn audit_page(
     headers: HeaderMap,
     Query(q): Query<PageQuery>,
 ) -> Response {
-    if let Err(resp) = require_auth(&state, &headers).await {
-        return resp;
-    }
+    let session = match require_auth(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
     let page = q.page.unwrap_or(1).max(1);
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&state.pool)
@@ -1113,7 +1266,7 @@ async fn audit_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(),
+        nav = nav_html(&session.role),
         pager = pager_html("/audit", page, has_more),
     );
     Html(html).into_response()
@@ -1124,11 +1277,11 @@ async fn delete_guest_data(
     headers: HeaderMap,
     Form(form): Form<DeleteMacForm>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -1171,11 +1324,11 @@ async fn save_settings(
     headers: HeaderMap,
     Form(form): Form<SettingsForm>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -1251,11 +1404,11 @@ async fn create_voucher(
     headers: HeaderMap,
     Form(form): Form<VoucherForm>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
-    if !constant_time_eq(&csrf, &form._csrf) {
+    if !constant_time_eq(&session.csrf, &form._csrf) {
         return html_error(
             StatusCode::FORBIDDEN,
             "Requête refusée",
@@ -1322,8 +1475,8 @@ async fn confirm_delete_voucher(
     headers: HeaderMap,
     Query(q): Query<DeleteVoucherQuery>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
     let Some(code_hash) = q.code_hash.filter(|h| !h.is_empty()) else {
@@ -1337,7 +1490,7 @@ async fn confirm_delete_voucher(
         "/vouchers/delete",
         "Supprimer ce voucher",
         "Cette action est définitive : les appareils qui n'ont pas encore utilisé ce bon ne pourront plus s'en servir.",
-        &csrf,
+        &session.csrf,
         &[("code_hash", &code_hash)],
     )
 }
@@ -1347,8 +1500,8 @@ async fn confirm_revoke_session(
     headers: HeaderMap,
     Query(q): Query<RevokeSessionQuery>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
     let Some(id) = q.id.filter(|i| !i.is_empty()) else {
@@ -1362,7 +1515,7 @@ async fn confirm_revoke_session(
         "/sessions/revoke",
         "Révoquer cette session",
         "L'appareil sera déconnecté immédiatement du réseau Wi-Fi.",
-        &csrf,
+        &session.csrf,
         &[("id", &id)],
     )
 }
@@ -1372,8 +1525,8 @@ async fn confirm_delete_guest_data(
     headers: HeaderMap,
     Query(q): Query<DeleteMacQuery>,
 ) -> Response {
-    let csrf = match require_auth(&state, &headers).await {
-        Ok(c) => c,
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
         Err(resp) => return resp,
     };
     let Some(mac) = q.mac.filter(|m| !m.is_empty()) else {
@@ -1387,9 +1540,567 @@ async fn confirm_delete_guest_data(
         "/privacy/delete",
         "Effacer les données de cette adresse MAC",
         "Cette action est définitive et exerce le droit à l'effacement (RGPD art. 17).",
-        &csrf,
+        &session.csrf,
         &[("mac", &mac)],
     )
+}
+
+fn valid_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 64
+        && u.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+pub async fn ensure_bootstrap_admin(
+    pool: &sqlx::SqlitePool,
+    username: &str,
+    password: &str,
+) -> Result<()> {
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT password_hash FROM admin_users WHERE username = ?")
+            .bind(username)
+            .fetch_optional(pool)
+            .await?;
+    let hash = hash_password(password)?;
+    match existing {
+        Some((stored,)) => {
+            if !verify_password(password, &stored) {
+                sqlx::query("UPDATE admin_users SET password_hash = ? WHERE username = ?")
+                    .bind(&hash)
+                    .bind(username)
+                    .execute(pool)
+                    .await?;
+                info!("Mot de passe du compte d'amorçage mis à jour depuis l'environnement");
+            }
+        }
+        None => {
+            sqlx::query(
+                "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)",
+            )
+            .bind(username)
+            .bind(&hash)
+            .bind(now_ts())
+            .execute(pool)
+            .await?;
+            info!(username, "Compte administrateur d'amorçage créé");
+        }
+    }
+    Ok(())
+}
+
+async fn count_admins(pool: &sqlx::SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'admin'")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+}
+
+async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    type AdminUserRow = (String, String, Option<String>, i64, Option<i64>);
+    let rows: Vec<AdminUserRow> = sqlx::query_as(
+        "SELECT username, role, totp_secret, created_at, last_login FROM admin_users ORDER BY username",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut rows_html = String::new();
+    for (username, role, totp, created, last_login) in &rows {
+        let totp_status = if totp.is_some() {
+            "activé"
+        } else {
+            "désactivé"
+        };
+        let actions = if username == &session.username {
+            "<span>—</span>".to_string()
+        } else {
+            format!(
+                r#"<form method="post" action="/users/delete" style="display:inline"><input type="hidden" name="_csrf" value="{session_csrf}"><input type="hidden" name="username" value="{username}"><button type="submit">Supprimer</button></form>"#,
+                session_csrf = session.csrf,
+                username = escape_html(username),
+            )
+        };
+        rows_html.push_str(&format!(
+            r#"<tr><td>{username}</td><td>{role}</td><td>{totp_status}</td><td>{created}</td><td>{last_login}</td><td>{actions}</td></tr>"#,
+            username = escape_html(username),
+            role = escape_html(role),
+            created = created,
+            last_login = last_login.map(|l| l.to_string()).unwrap_or_else(|| "—".into()),
+        ));
+    }
+    if rows_html.is_empty() {
+        rows_html = "<tr><td colspan=\"6\">Aucun utilisateur.</td></tr>".into();
+    }
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Utilisateurs - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>Utilisateurs administrateurs</h1>
+    <section>
+      <table>
+        <caption>Comptes d'accès à l'administration</caption>
+        <thead><tr><th scope="col">Identifiant</th><th scope="col">Rôle</th><th scope="col">2FA</th><th scope="col">Créé à</th><th scope="col">Dernier login</th><th scope="col">Action</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Ajouter un utilisateur</h2>
+      <form method="post" action="/users/add">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label for="u_name">Identifiant</label>
+        <input id="u_name" type="text" name="username" required pattern="[A-Za-z0-9._-]+" maxlength="64">
+        <label for="u_pwd">Mot de passe (12 caractères minimum)</label>
+        <input id="u_pwd" type="password" name="password" required minlength="12" autocomplete="new-password">
+        <label for="u_role">Rôle</label>
+        <select id="u_role" name="role">
+          <option value="admin">Administrateur (lecture et écriture)</option>
+          <option value="observer">Observateur (lecture seule)</option>
+        </select>
+        <button type="submit">Créer le compte</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>Changer mon mot de passe</h2>
+      <form method="post" action="/users/password">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label for="cp_cur">Mot de passe actuel</label>
+        <input id="cp_cur" type="password" name="current_password" required autocomplete="current-password">
+        <label for="cp_new">Nouveau mot de passe (12 caractères minimum)</label>
+        <input id="cp_new" type="password" name="new_password" required minlength="12" autocomplete="new-password">
+        <button type="submit">Changer</button>
+      </form>
+      <p>Le changement de mot de passe déconnecte immédiatement toutes les sessions du compte.</p>
+    </section>
+
+    <section>
+      <h2>Authentification à deux facteurs (TOTP)</h2>
+      <form method="post" action="/users/totp">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label for="t_user">Compte concerné</label>
+        <select id="t_user" name="username">
+          {totp_options}
+        </select>
+        <button type="submit" name="action" value="enable">Activer la 2FA</button>
+        <button type="submit" name="action" value="disable">Désactiver la 2FA</button>
+      </form>
+      <p>L'activation génère un secret à saisir dans votre application d'authentification (Aegis, Google Authenticator…). La confirmation exige un code valide et déconnecte les sessions du compte.</p>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(&session.role),
+        session_csrf = session.csrf,
+        totp_options = rows
+            .iter()
+            .map(|(u, _, _, _, _)| format!(
+                r#"<option value="{u}">{u}</option>"#,
+                u = escape_html(u)
+            ))
+            .collect::<Vec<_>>()
+            .join(""),
+    );
+    Html(html).into_response()
+}
+
+async fn add_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AddUserForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    if !valid_username(&form.username) || form.password.len() < 12 {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Identifiant ou mot de passe invalide (12 caractères minimum).",
+        );
+    }
+    if form.role != "admin" && form.role != "observer" {
+        return html_error(StatusCode::BAD_REQUEST, "Requête invalide", "Rôle inconnu.");
+    }
+    let exists: Option<(String,)> =
+        sqlx::query_as("SELECT username FROM admin_users WHERE username = ?")
+            .bind(&form.username)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    if exists.is_some() {
+        return html_error(
+            StatusCode::CONFLICT,
+            "Compte existant",
+            "Cet identifiant est déjà pris.",
+        );
+    }
+    let hash = match hash_password(&form.password) {
+        Ok(h) => h,
+        Err(e) => {
+            error!(error = %e, "Échec du hachage du mot de passe");
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erreur interne",
+                "Création impossible.",
+            );
+        }
+    };
+    if let Err(e) = sqlx::query(
+        "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&form.username)
+    .bind(&hash)
+    .bind(&form.role)
+    .bind(now_ts())
+    .execute(&state.pool)
+    .await
+    {
+        error!(error = %e, "Échec de création de l'utilisateur");
+        return html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Erreur interne",
+            "Création impossible.",
+        );
+    }
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &session.username,
+        "user_created",
+        &format!("cible={} role={}", form.username, form.role),
+    )
+    .await;
+    Redirect::to("/users").into_response()
+}
+
+async fn delete_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<DeleteUserForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    if form.username == session.username {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Action refusée",
+            "Impossible de supprimer son propre compte.",
+        );
+    }
+    let target_role: Option<(String,)> =
+        sqlx::query_as("SELECT role FROM admin_users WHERE username = ?")
+            .bind(&form.username)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    if target_role.is_none() {
+        return html_error(
+            StatusCode::NOT_FOUND,
+            "Introuvable",
+            "Ce compte n'existe pas.",
+        );
+    }
+    if target_role.unwrap().0 == "admin" && count_admins(&state.pool).await <= 1 {
+        return html_error(
+            StatusCode::CONFLICT,
+            "Action refusée",
+            "Impossible de supprimer le dernier administrateur.",
+        );
+    }
+    let _ = sqlx::query("DELETE FROM admin_users WHERE username = ?")
+        .bind(&form.username)
+        .execute(&state.pool)
+        .await;
+    revoke_user_sessions(&state.pool, &form.username).await;
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &session.username,
+        "user_deleted",
+        &format!("cible={}", form.username),
+    )
+    .await;
+    Redirect::to("/users").into_response()
+}
+
+async fn change_own_password(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<ChangePasswordForm>,
+) -> Response {
+    let session = match require_auth(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    if form.new_password.len() < 12 {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Le nouveau mot de passe doit contenir au moins 12 caractères.",
+        );
+    }
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT password_hash FROM admin_users WHERE username = ?")
+            .bind(&session.username)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((hash,)) = row else {
+        return redirect_login();
+    };
+    if !verify_password(&form.current_password, &hash) {
+        return html_error(
+            StatusCode::UNAUTHORIZED,
+            "Connexion refusée",
+            "Mot de passe actuel incorrect.",
+        );
+    }
+    let new_hash = match hash_password(&form.new_password) {
+        Ok(h) => h,
+        Err(e) => {
+            error!(error = %e, "Échec du hachage du mot de passe");
+            return html_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Erreur interne",
+                "Changement impossible.",
+            );
+        }
+    };
+    if let Err(e) = sqlx::query("UPDATE admin_users SET password_hash = ? WHERE username = ?")
+        .bind(&new_hash)
+        .bind(&session.username)
+        .execute(&state.pool)
+        .await
+    {
+        error!(error = %e, "Échec du changement de mot de passe");
+        return html_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Erreur interne",
+            "Changement impossible.",
+        );
+    }
+    revoke_user_sessions(&state.pool, &session.username).await;
+    log_event(
+        &state.pool,
+        state.config.syslog_host.as_deref(),
+        &session.username,
+        "password_changed",
+        "",
+    )
+    .await;
+    let mut resp = Redirect::to("/login").into_response();
+    resp.headers_mut()
+        .append(header::SET_COOKIE, expired_cookie("admin_session"));
+    resp
+}
+
+async fn toggle_totp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<TotpForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    let target: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT totp_secret FROM admin_users WHERE username = ?")
+            .bind(&form.username)
+            .fetch_optional(&state.pool)
+            .await
+            .unwrap_or(None);
+    let Some((_current_secret,)) = target else {
+        return html_error(
+            StatusCode::NOT_FOUND,
+            "Introuvable",
+            "Ce compte n'existe pas.",
+        );
+    };
+    match form.action.as_str() {
+        "disable" => {
+            let _ = sqlx::query("UPDATE admin_users SET totp_secret = NULL WHERE username = ?")
+                .bind(&form.username)
+                .execute(&state.pool)
+                .await;
+            revoke_user_sessions(&state.pool, &form.username).await;
+            log_event(
+                &state.pool,
+                state.config.syslog_host.as_deref(),
+                &session.username,
+                "totp_disabled",
+                &format!("cible={}", form.username),
+            )
+            .await;
+            let mut resp = Redirect::to("/users").into_response();
+            if form.username == session.username {
+                resp.headers_mut()
+                    .append(header::SET_COOKIE, expired_cookie("admin_session"));
+            }
+            resp
+        }
+        "enable" => {
+            let secret = generate_totp_secret();
+            totp_setup_page(&state, &session, &form.username, &secret, None).await
+        }
+        "confirm_enable" => {
+            let Some(secret) = form.secret.as_deref().filter(|s| !s.is_empty()) else {
+                return html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Requête invalide",
+                    "Secret manquant.",
+                );
+            };
+            if !verify_totp(secret, form.code.as_deref().unwrap_or(""), now_ts()) {
+                return totp_setup_page(
+                    &state,
+                    &session,
+                    &form.username,
+                    secret,
+                    Some("Code invalide : vérifiez l'heure de votre appareil et réessayez."),
+                )
+                .await;
+            }
+            let encrypted = match crate::crypto::encrypt_secret(secret, &state.config.master_key) {
+                Ok(e) => e,
+                Err(e) => {
+                    error!(error = %e, "Échec du chiffrement du secret TOTP");
+                    return html_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Erreur interne",
+                        "Activation impossible.",
+                    );
+                }
+            };
+            let _ = sqlx::query("UPDATE admin_users SET totp_secret = ? WHERE username = ?")
+                .bind(&encrypted)
+                .bind(&form.username)
+                .execute(&state.pool)
+                .await;
+            revoke_user_sessions(&state.pool, &form.username).await;
+            log_event(
+                &state.pool,
+                state.config.syslog_host.as_deref(),
+                &session.username,
+                "totp_enabled",
+                &format!("cible={}", form.username),
+            )
+            .await;
+            let mut resp = Redirect::to("/login").into_response();
+            if form.username == session.username {
+                resp.headers_mut()
+                    .append(header::SET_COOKIE, expired_cookie("admin_session"));
+            }
+            resp
+        }
+        _ => html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Action inconnue.",
+        ),
+    }
+}
+
+async fn totp_setup_page(
+    _state: &AppState,
+    session: &AdminSession,
+    username: &str,
+    secret: &str,
+    error_msg: Option<&str>,
+) -> Response {
+    let grouped: String = secret
+        .as_bytes()
+        .chunks(4)
+        .map(|c| String::from_utf8_lossy(c).to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let issuer = "BoWiz%20Portail";
+    let otpauth = format!(
+        "otpauth://totp/{issuer}:{username}?secret={secret}&issuer={issuer}&digits=6&period=30"
+    );
+    let err_html = error_msg
+        .map(|e| format!("<div class=\"err\" role=\"alert\">{}</div>", escape_html(e)))
+        .unwrap_or_default();
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2FA - BoWiz Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <main>
+    {nav}
+    <h1>Activer la 2FA pour {username}</h1>
+    {err_html}
+    <section>
+      <p>Saisissez ce secret dans votre application d'authentification :</p>
+      <p style="font-family:monospace;font-size:1.3rem;letter-spacing:.2em;word-break:break-all">{grouped}</p>
+      <p>URI otpauth (si saisie manuelle) :</p>
+      <p style="font-family:monospace;font-size:.8rem;word-break:break-all">{otpauth}</p>
+      <form method="post" action="/users/totp">
+        <input type="hidden" name="_csrf" value="{csrf}">
+        <input type="hidden" name="action" value="confirm_enable">
+        <input type="hidden" name="username" value="{username}">
+        <input type="hidden" name="secret" value="{secret}">
+        <label for="t_code">Code à 6 chiffres généré par l'application</label>
+        <input id="t_code" type="text" name="code" required inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code">
+        <button type="submit">Confirmer l'activation</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(&session.role),
+        username = escape_html(username),
+        csrf = session.csrf,
+    );
+    Html(html).into_response()
 }
 
 async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
@@ -1435,13 +2146,19 @@ mod tests {
         let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let key = [7u8; 32];
-        let (token, csrf) = create_session(&pool, &key).await.unwrap();
+        sqlx::query(
+            "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES ('admin', 'x', 'admin', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (token, csrf) = create_session(&pool, &key, "admin").await.unwrap();
         assert_eq!(
-            session_csrf(&pool, &key, &token).await.as_deref(),
-            Some(csrf.as_str())
+            session_info(&pool, &key, &token).await.map(|s| s.csrf),
+            Some(csrf)
         );
         remove_session(&pool, &key, &token).await;
-        assert_eq!(session_csrf(&pool, &key, &token).await, None);
+        assert_eq!(session_info(&pool, &key, &token).await, None);
     }
 
     #[tokio::test]
@@ -1449,15 +2166,15 @@ mod tests {
         let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
         let key = [7u8; 32];
-        assert_eq!(session_csrf(&pool, &key, "inexistant").await, None);
+        assert_eq!(session_info(&pool, &key, "inexistant").await, None);
     }
 
     #[tokio::test]
     async fn test_session_wrong_master_key() {
         let pool = sqlx::sqlite::SqlitePool::connect(":memory:").await.unwrap();
         sqlx::migrate!("./migrations").run(&pool).await.unwrap();
-        let (token, _) = create_session(&pool, &[1u8; 32]).await.unwrap();
-        assert_eq!(session_csrf(&pool, &[2u8; 32], &token).await, None);
+        let (token, _) = create_session(&pool, &[1u8; 32], "admin").await.unwrap();
+        assert_eq!(session_info(&pool, &[2u8; 32], &token).await, None);
     }
 
     #[test]

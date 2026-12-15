@@ -55,6 +55,7 @@ async fn main() -> Result<()> {
 
     let cfg = AppConfig::from_env()?;
     let pool = db::init_db(&cfg.db_path).await?;
+    admin::ensure_bootstrap_admin(&pool, &cfg.admin_user, &cfg.admin_password).await?;
     db::spawn_gdpr_purge_task(
         pool.clone(),
         cfg.gdpr_retention_extra_sec,
