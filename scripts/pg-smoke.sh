@@ -38,8 +38,19 @@ CSRF=$(echo "$LOGIN" | grep -o 'name="_csrf" value="[^"]*"' | head -1 | sed 's/.
 curl -s -b "$WORK/cookies" -c "$WORK/cookies" -o /dev/null \
   -d "_csrf=$CSRF&username=admin&password=SmokePg!2026xyz" \
   http://127.0.0.1:18081/login
-curl -sf -b "$WORK/cookies" http://127.0.0.1:18081/dashboard > /dev/null \
-  || { echo "ÉCHEC : /dashboard inaccessible après connexion"; exit 1; }
+curl -sf -b "$WORK/cookies" http://127.0.0.1:18081/ > /dev/null \
+  || { echo "ÉCHEC : page d'accueil admin inaccessible après connexion"; exit 1; }
 echo "OK : connexion admin sur PostgreSQL"
+
+# Création d'un voucher (chemin d'écriture complet : hash + pepper + INSERT)
+VCSRF=$(curl -s -b "$WORK/cookies" http://127.0.0.1:18081/ | grep -o 'name="_csrf" value="[^"]*"' | head -1 | sed 's/.*value="//;s/"//')
+[ -n "$VCSRF" ] || { echo "ÉCHEC : CSRF introuvable sur la page d'accueil"; exit 1; }
+curl -sf -b "$WORK/cookies" -o "$WORK/voucher.html" \
+  -d "_csrf=$VCSRF&duration_minutes=120&max_devices=3&expires_at=" \
+  http://127.0.0.1:18081/vouchers \
+  || { echo "ÉCHEC : création de voucher refusée"; exit 1; }
+grep -qE '[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}-[A-Z0-9]{4}' "$WORK/voucher.html" \
+  || { echo "ÉCHEC : code de voucher absent de la page de confirmation"; exit 1; }
+echo "OK : création de voucher sur PostgreSQL"
 
 echo "Smoke PostgreSQL : tout est vert."

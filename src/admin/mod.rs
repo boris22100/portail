@@ -36,10 +36,10 @@ pub async fn create_session(
     let token = generate_session_token();
     let csrf = generate_session_token();
     let now = now_ts();
-    sqlx::query(
+    sqlx::query(crate::db::q(
         "INSERT INTO admin_sessions (token_hash, csrf, created_at, last_seen, username)
          VALUES (?, ?, ?, ?, ?)",
-    )
+    ))
     .bind(hash_token(&token, master_key))
     .bind(&csrf)
     .bind(now)
@@ -67,11 +67,11 @@ pub async fn session_info(
     token: &str,
 ) -> Option<AdminSession> {
     let token_hash = hash_token(token, master_key);
-    let row: Option<(String, i64, String)> = sqlx::query_as(
+    let row: Option<(String, i64, String)> = sqlx::query_as(crate::db::q(
         "SELECT s.csrf, s.last_seen, u.role
          FROM admin_sessions s JOIN admin_users u ON u.username = s.username
          WHERE s.token_hash = ?",
-    )
+    ))
     .bind(&token_hash)
     .fetch_optional(pool)
     .await
@@ -79,24 +79,29 @@ pub async fn session_info(
     .flatten();
     let (csrf, last_seen, role) = row?;
     if now_ts() - last_seen > SESSION_TTL_SEC {
-        let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
-            .bind(&token_hash)
-            .execute(pool)
-            .await;
-        return None;
-    }
-    let _ = sqlx::query("UPDATE admin_sessions SET last_seen = ? WHERE token_hash = ?")
-        .bind(now_ts())
+        let _ = sqlx::query(crate::db::q(
+            "DELETE FROM admin_sessions WHERE token_hash = ?",
+        ))
         .bind(&token_hash)
         .execute(pool)
         .await;
-    let username_row: Option<(String,)> =
-        sqlx::query_as("SELECT username FROM admin_sessions WHERE token_hash = ?")
-            .bind(&token_hash)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+        return None;
+    }
+    let _ = sqlx::query(crate::db::q(
+        "UPDATE admin_sessions SET last_seen = ? WHERE token_hash = ?",
+    ))
+    .bind(now_ts())
+    .bind(&token_hash)
+    .execute(pool)
+    .await;
+    let username_row: Option<(String,)> = sqlx::query_as(crate::db::q(
+        "SELECT username FROM admin_sessions WHERE token_hash = ?",
+    ))
+    .bind(&token_hash)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
     Some(AdminSession {
         csrf,
         username: username_row.map(|r| r.0).unwrap_or_default(),
@@ -106,18 +111,22 @@ pub async fn session_info(
 
 /// Supprime la session admin correspondant au jeton.
 pub async fn remove_session(pool: &crate::db::DbPool, master_key: &[u8; 32], token: &str) {
-    let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash = ?")
-        .bind(hash_token(token, master_key))
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(crate::db::q(
+        "DELETE FROM admin_sessions WHERE token_hash = ?",
+    ))
+    .bind(hash_token(token, master_key))
+    .execute(pool)
+    .await;
 }
 
 /// Invalide toutes les sessions d'un compte (rotation de mot de passe, 2FA)
 pub async fn revoke_user_sessions(pool: &crate::db::DbPool, username: &str) {
-    let _ = sqlx::query("DELETE FROM admin_sessions WHERE username = ?")
-        .bind(username)
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(crate::db::q(
+        "DELETE FROM admin_sessions WHERE username = ?",
+    ))
+    .bind(username)
+    .execute(pool)
+    .await;
 }
 
 #[derive(Deserialize)]
@@ -538,9 +547,9 @@ async fn login_submit(
             "Jeton CSRF invalide : rechargez la page et réessayez.",
         );
     }
-    let user_row: Option<(String, String, Option<String>)> = sqlx::query_as(
+    let user_row: Option<(String, String, Option<String>)> = sqlx::query_as(crate::db::q(
         "SELECT password_hash, role, totp_secret FROM admin_users WHERE username = ?",
-    )
+    ))
     .bind(&form.username)
     .fetch_optional(&state.pool)
     .await
@@ -605,11 +614,13 @@ async fn login_submit(
             );
         }
     }
-    let _ = sqlx::query("UPDATE admin_users SET last_login = ? WHERE username = ?")
-        .bind(now_ts())
-        .bind(&form.username)
-        .execute(&state.pool)
-        .await;
+    let _ = sqlx::query(crate::db::q(
+        "UPDATE admin_users SET last_login = ? WHERE username = ?",
+    ))
+    .bind(now_ts())
+    .bind(&form.username)
+    .execute(&state.pool)
+    .await;
     let (token, _) =
         match create_session(&state.pool, &state.config.master_key, &form.username).await {
             Ok(t) => t,
@@ -712,12 +723,13 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let sel_dark = if theme == "dark" { "selected" } else { "" };
     let sel_bowiz = if theme == "bowiz" { "selected" } else { "" };
 
-    let active_sessions: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
-            .bind(now_ts())
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0);
+    let active_sessions: i64 = sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM sessions WHERE expires_at > ?",
+    ))
+    .bind(now_ts())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
 
     let driver_degraded = {
         let h = state
@@ -730,9 +742,9 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         (None, _) => "Mode DRY-RUN (contrôleur non configuré)".to_string(),
         (Some(_), false) => "Contrôleur Wi-Fi : <strong>opérationnel</strong>".to_string(),
         (Some(_), true) => {
-            let pending: i64 = sqlx::query_scalar(
+            let pending: i64 = sqlx::query_scalar(crate::db::q(
                 "SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?",
-            )
+            ))
             .bind(now_ts())
             .fetch_one(&state.pool)
             .await
@@ -828,10 +840,10 @@ async fn fetch_sessions(
     pool: &crate::db::DbPool,
     mac: &str,
 ) -> Result<Vec<SessionRecord>, sqlx::Error> {
-    let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, String, i64, i64)> = sqlx::query_as(crate::db::q(
         "SELECT client_mac, ap_mac, auth_method, authorized_at, expires_at
          FROM sessions WHERE client_mac = ? ORDER BY authorized_at DESC LIMIT 100",
-    )
+    ))
     .bind(mac)
     .fetch_all(pool)
     .await?;
@@ -999,15 +1011,15 @@ async fn vouchers_page(
         Err(resp) => return resp,
     };
     let page = q.page.unwrap_or(1).max(1);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vouchers")
+    let total: i64 = sqlx::query_scalar(crate::db::q("SELECT COUNT(*) FROM vouchers"))
         .fetch_one(&state.pool)
         .await
         .unwrap_or(0);
 
     type VoucherRow = (String, String, i64, i64, i64, Option<i64>, i64);
     let rows: Vec<VoucherRow> = sqlx::query_as(
-        "SELECT code_hash, code_prefix, duration_minutes, max_devices, used_count, expires_at, created_at
-         FROM vouchers ORDER BY created_at DESC LIMIT ? OFFSET ?",
+        crate::db::q("SELECT code_hash, code_prefix, duration_minutes, max_devices, used_count, expires_at, created_at
+         FROM vouchers ORDER BY created_at DESC LIMIT ? OFFSET ?"),
     )
     .bind(PAGE_SIZE)
     .bind(page_offset(page))
@@ -1080,7 +1092,7 @@ async fn delete_voucher(
             "Jeton CSRF invalide : rechargez la page et réessayez.",
         );
     }
-    let res = sqlx::query("DELETE FROM vouchers WHERE code_hash = ?")
+    let res = sqlx::query(crate::db::q("DELETE FROM vouchers WHERE code_hash = ?"))
         .bind(&form.code_hash)
         .execute(&state.pool)
         .await;
@@ -1120,22 +1132,25 @@ async fn sessions_page(
         Err(resp) => return resp,
     };
     let page = q.page.unwrap_or(1).max(1);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
-        .bind(now_ts())
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or(0);
-
-    let rows: Vec<(String, String, Option<String>, String, String, i64)> = sqlx::query_as(
-        "SELECT id, client_mac, ap_mac, site, auth_method, expires_at
-         FROM sessions WHERE expires_at > ? ORDER BY authorized_at DESC LIMIT ? OFFSET ?",
-    )
+    let total: i64 = sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM sessions WHERE expires_at > ?",
+    ))
     .bind(now_ts())
-    .bind(PAGE_SIZE)
-    .bind(page_offset(page))
-    .fetch_all(&state.pool)
+    .fetch_one(&state.pool)
     .await
-    .unwrap_or_default();
+    .unwrap_or(0);
+
+    let rows: Vec<(String, String, Option<String>, String, String, i64)> =
+        sqlx::query_as(crate::db::q(
+            "SELECT id, client_mac, ap_mac, site, auth_method, expires_at
+         FROM sessions WHERE expires_at > ? ORDER BY authorized_at DESC LIMIT ? OFFSET ?",
+        ))
+        .bind(now_ts())
+        .bind(PAGE_SIZE)
+        .bind(page_offset(page))
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default();
 
     let mut rows_html = String::new();
     for (id, mac, ap, site, method, exp) in &rows {
@@ -1197,12 +1212,13 @@ async fn revoke_session(
             "Jeton CSRF invalide : rechargez la page et réessayez.",
         );
     }
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT client_mac, site FROM sessions WHERE id = ?")
-            .bind(&form.id)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let row: Option<(String, String)> = sqlx::query_as(crate::db::q(
+        "SELECT client_mac, site FROM sessions WHERE id = ?",
+    ))
+    .bind(&form.id)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
 
     let Some((mac, site)) = row else {
         return html_error(
@@ -1212,7 +1228,7 @@ async fn revoke_session(
         );
     };
 
-    if let Err(e) = sqlx::query("DELETE FROM sessions WHERE id = ?")
+    if let Err(e) = sqlx::query(crate::db::q("DELETE FROM sessions WHERE id = ?"))
         .bind(&form.id)
         .execute(&state.pool)
         .await
@@ -1249,13 +1265,13 @@ async fn audit_page(
         Err(resp) => return resp,
     };
     let page = q.page.unwrap_or(1).max(1);
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
+    let total: i64 = sqlx::query_scalar(crate::db::q("SELECT COUNT(*) FROM audit_log"))
         .fetch_one(&state.pool)
         .await
         .unwrap_or(0);
 
     let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT ts, actor, action, details FROM audit_log ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+        crate::db::q("SELECT ts, actor, action, details FROM audit_log ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?"),
     )
     .bind(PAGE_SIZE)
     .bind(page_offset(page))
@@ -1330,7 +1346,7 @@ async fn delete_guest_data(
             "L'adresse MAC saisie est invalide (format attendu : aa:bb:cc:dd:ee:ff).",
         );
     }
-    let res = sqlx::query("DELETE FROM sessions WHERE client_mac = ?")
+    let res = sqlx::query(crate::db::q("DELETE FROM sessions WHERE client_mac = ?"))
         .bind(&form.mac)
         .execute(&state.pool)
         .await;
@@ -1468,8 +1484,8 @@ async fn create_voucher(
     let prefix = &code[..4];
 
     if let Err(e) = sqlx::query(
-        "INSERT INTO vouchers (code_hash, code_prefix, duration_minutes, max_devices, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
+        crate::db::q("INSERT INTO vouchers (code_hash, code_prefix, duration_minutes, max_devices, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)"),
     )
     .bind(&hash)
     .bind(prefix)
@@ -1592,26 +1608,29 @@ pub async fn ensure_bootstrap_admin(
     username: &str,
     password: &str,
 ) -> Result<()> {
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT password_hash FROM admin_users WHERE username = ?")
-            .bind(username)
-            .fetch_optional(pool)
-            .await?;
+    let existing: Option<(String,)> = sqlx::query_as(crate::db::q(
+        "SELECT password_hash FROM admin_users WHERE username = ?",
+    ))
+    .bind(username)
+    .fetch_optional(pool)
+    .await?;
     let hash = hash_password(password)?;
     match existing {
         Some((stored,)) => {
             if !verify_password(password, &stored) {
-                sqlx::query("UPDATE admin_users SET password_hash = ? WHERE username = ?")
-                    .bind(&hash)
-                    .bind(username)
-                    .execute(pool)
-                    .await?;
+                sqlx::query(crate::db::q(
+                    "UPDATE admin_users SET password_hash = ? WHERE username = ?",
+                ))
+                .bind(&hash)
+                .bind(username)
+                .execute(pool)
+                .await?;
                 info!("Mot de passe du compte d'amorçage mis à jour depuis l'environnement");
             }
         }
         None => {
             sqlx::query(
-                "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)",
+                crate::db::q("INSERT INTO admin_users (username, password_hash, role, created_at) VALUES (?, ?, 'admin', ?)"),
             )
             .bind(username)
             .bind(&hash)
@@ -1625,10 +1644,12 @@ pub async fn ensure_bootstrap_admin(
 }
 
 async fn count_admins(pool: &crate::db::DbPool) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM admin_users WHERE role = 'admin'")
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
+    sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM admin_users WHERE role = 'admin'",
+    ))
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0)
 }
 
 async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -1638,7 +1659,7 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     };
     type AdminUserRow = (String, String, Option<String>, i64, Option<i64>);
     let rows: Vec<AdminUserRow> = sqlx::query_as(
-        "SELECT username, role, totp_secret, created_at, last_login FROM admin_users ORDER BY username",
+        crate::db::q("SELECT username, role, totp_secret, created_at, last_login FROM admin_users ORDER BY username"),
     )
     .fetch_all(&state.pool)
     .await
@@ -1778,12 +1799,13 @@ async fn add_user(
     if form.role != "admin" && form.role != "observer" {
         return html_error(StatusCode::BAD_REQUEST, "Requête invalide", "Rôle inconnu.");
     }
-    let exists: Option<(String,)> =
-        sqlx::query_as("SELECT username FROM admin_users WHERE username = ?")
-            .bind(&form.username)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let exists: Option<(String,)> = sqlx::query_as(crate::db::q(
+        "SELECT username FROM admin_users WHERE username = ?",
+    ))
+    .bind(&form.username)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     if exists.is_some() {
         return html_error(
             StatusCode::CONFLICT,
@@ -1802,9 +1824,9 @@ async fn add_user(
             );
         }
     };
-    if let Err(e) = sqlx::query(
+    if let Err(e) = sqlx::query(crate::db::q(
         "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES (?, ?, ?, ?)",
-    )
+    ))
     .bind(&form.username)
     .bind(&hash)
     .bind(&form.role)
@@ -1853,12 +1875,13 @@ async fn delete_user(
             "Impossible de supprimer son propre compte.",
         );
     }
-    let target_role: Option<(String,)> =
-        sqlx::query_as("SELECT role FROM admin_users WHERE username = ?")
-            .bind(&form.username)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let target_role: Option<(String,)> = sqlx::query_as(crate::db::q(
+        "SELECT role FROM admin_users WHERE username = ?",
+    ))
+    .bind(&form.username)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     if target_role.is_none() {
         return html_error(
             StatusCode::NOT_FOUND,
@@ -1873,7 +1896,7 @@ async fn delete_user(
             "Impossible de supprimer le dernier administrateur.",
         );
     }
-    let _ = sqlx::query("DELETE FROM admin_users WHERE username = ?")
+    let _ = sqlx::query(crate::db::q("DELETE FROM admin_users WHERE username = ?"))
         .bind(&form.username)
         .execute(&state.pool)
         .await;
@@ -1912,12 +1935,13 @@ async fn change_own_password(
             "Le nouveau mot de passe doit contenir au moins 12 caractères.",
         );
     }
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT password_hash FROM admin_users WHERE username = ?")
-            .bind(&session.username)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let row: Option<(String,)> = sqlx::query_as(crate::db::q(
+        "SELECT password_hash FROM admin_users WHERE username = ?",
+    ))
+    .bind(&session.username)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     let Some((hash,)) = row else {
         return redirect_login();
     };
@@ -1939,11 +1963,13 @@ async fn change_own_password(
             );
         }
     };
-    if let Err(e) = sqlx::query("UPDATE admin_users SET password_hash = ? WHERE username = ?")
-        .bind(&new_hash)
-        .bind(&session.username)
-        .execute(&state.pool)
-        .await
+    if let Err(e) = sqlx::query(crate::db::q(
+        "UPDATE admin_users SET password_hash = ? WHERE username = ?",
+    ))
+    .bind(&new_hash)
+    .bind(&session.username)
+    .execute(&state.pool)
+    .await
     {
         error!(error = %e, "Échec du changement de mot de passe");
         return html_error(
@@ -1983,12 +2009,13 @@ async fn toggle_totp(
             "Jeton CSRF invalide : rechargez la page et réessayez.",
         );
     }
-    let target: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT totp_secret FROM admin_users WHERE username = ?")
-            .bind(&form.username)
-            .fetch_optional(&state.pool)
-            .await
-            .unwrap_or(None);
+    let target: Option<(Option<String>,)> = sqlx::query_as(crate::db::q(
+        "SELECT totp_secret FROM admin_users WHERE username = ?",
+    ))
+    .bind(&form.username)
+    .fetch_optional(&state.pool)
+    .await
+    .unwrap_or(None);
     let Some((_current_secret,)) = target else {
         return html_error(
             StatusCode::NOT_FOUND,
@@ -1998,10 +2025,12 @@ async fn toggle_totp(
     };
     match form.action.as_str() {
         "disable" => {
-            let _ = sqlx::query("UPDATE admin_users SET totp_secret = NULL WHERE username = ?")
-                .bind(&form.username)
-                .execute(&state.pool)
-                .await;
+            let _ = sqlx::query(crate::db::q(
+                "UPDATE admin_users SET totp_secret = NULL WHERE username = ?",
+            ))
+            .bind(&form.username)
+            .execute(&state.pool)
+            .await;
             revoke_user_sessions(&state.pool, &form.username).await;
             log_event(
                 &state.pool,
@@ -2051,11 +2080,13 @@ async fn toggle_totp(
                     );
                 }
             };
-            let _ = sqlx::query("UPDATE admin_users SET totp_secret = ? WHERE username = ?")
-                .bind(&encrypted)
-                .bind(&form.username)
-                .execute(&state.pool)
-                .await;
+            let _ = sqlx::query(crate::db::q(
+                "UPDATE admin_users SET totp_secret = ? WHERE username = ?",
+            ))
+            .bind(&encrypted)
+            .bind(&form.username)
+            .execute(&state.pool)
+            .await;
             revoke_user_sessions(&state.pool, &form.username).await;
             log_event(
                 &state.pool,
@@ -2153,11 +2184,13 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
         (state.driver.is_some(), h.degraded())
     };
     let pending: i64 = if db_ok {
-        sqlx::query_scalar("SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?")
-            .bind(now_ts())
-            .fetch_one(&state.pool)
-            .await
-            .unwrap_or(0)
+        sqlx::query_scalar(crate::db::q(
+            "SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?",
+        ))
+        .bind(now_ts())
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0)
     } else {
         0
     };
@@ -2191,11 +2224,13 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
-    let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE expires_at > ?")
-        .bind(now_ts())
-        .fetch_one(&state.pool)
-        .await
-        .unwrap_or(0);
+    let active: i64 = sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM sessions WHERE expires_at > ?",
+    ))
+    .bind(now_ts())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
     (
         [
             (
@@ -2237,7 +2272,7 @@ mod tests {
             .unwrap();
         let key = [7u8; 32];
         sqlx::query(
-            "INSERT INTO admin_users (username, password_hash, role, created_at) VALUES ('admin', 'x', 'admin', 0)",
+            crate::db::q("INSERT INTO admin_users (username, password_hash, role, created_at) VALUES ('admin', 'x', 'admin', 0)"),
         )
         .execute(&pool)
         .await

@@ -85,9 +85,9 @@ pub async fn enqueue_pending_authorization(
     expires_at: i64,
 ) {
     let res = sqlx::query(
-        "INSERT INTO pending_authorizations
+        crate::db::q("INSERT INTO pending_authorizations
          (client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
     )
     .bind(&req.client_mac)
     .bind(&req.ap_mac)
@@ -129,8 +129,8 @@ pub fn spawn_driver_retry_task(
                 i64,
             );
             let rows: Vec<PendingRow> = sqlx::query_as(
-                    "SELECT id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at
-                     FROM pending_authorizations WHERE expires_at > ? ORDER BY created_at LIMIT 20",
+                    crate::db::q("SELECT id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at
+                     FROM pending_authorizations WHERE expires_at > ? ORDER BY created_at LIMIT 20"),
                 )
                 .bind(now_ts())
                 .fetch_all(&pool)
@@ -150,10 +150,12 @@ pub fn spawn_driver_retry_task(
                 };
                 match driver.authorize(&req, &grant).await {
                     Ok(()) => {
-                        let _ = sqlx::query("DELETE FROM pending_authorizations WHERE id = ?")
-                            .bind(id)
-                            .execute(&pool)
-                            .await;
+                        let _ = sqlx::query(crate::db::q(
+                            "DELETE FROM pending_authorizations WHERE id = ?",
+                        ))
+                        .bind(id)
+                        .execute(&pool)
+                        .await;
                         if let Ok(mut h) = health.lock() {
                             h.record_ok();
                         }
@@ -172,7 +174,7 @@ pub fn spawn_driver_retry_task(
                             h.record_failure(&msg);
                         }
                         let _ = sqlx::query(
-                            "UPDATE pending_authorizations SET attempts = attempts + 1 WHERE id = ?",
+                            crate::db::q("UPDATE pending_authorizations SET attempts = attempts + 1 WHERE id = ?"),
                         )
                         .bind(id)
                         .execute(&pool)
@@ -181,10 +183,12 @@ pub fn spawn_driver_retry_task(
                     }
                 }
             }
-            let _ = sqlx::query("DELETE FROM pending_authorizations WHERE expires_at < ?")
-                .bind(now_ts())
-                .execute(&pool)
-                .await;
+            let _ = sqlx::query(crate::db::q(
+                "DELETE FROM pending_authorizations WHERE expires_at < ?",
+            ))
+            .bind(now_ts())
+            .execute(&pool)
+            .await;
         }
     });
 }

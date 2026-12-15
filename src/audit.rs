@@ -237,13 +237,15 @@ pub async fn log_event(
 ) {
     let (actor, action, details) = (sanitize(actor), sanitize(action), sanitize(details));
     let ts = now_ts();
-    let _ = sqlx::query("INSERT INTO audit_log (ts, actor, action, details) VALUES (?, ?, ?, ?)")
-        .bind(ts)
-        .bind(&actor)
-        .bind(&action)
-        .bind(&details)
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(crate::db::q(
+        "INSERT INTO audit_log (ts, actor, action, details) VALUES (?, ?, ?, ?)",
+    ))
+    .bind(ts)
+    .bind(&actor)
+    .bind(&action)
+    .bind(&details)
+    .execute(pool)
+    .await;
 
     info!(target: "audit", actor = %actor, action = %action, details = %details, "Événement d'audit");
 

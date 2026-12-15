@@ -370,8 +370,8 @@ async fn authorize_guest(
 
     let v_hash = hash_voucher(&form.code, &state.config.master_key);
     let claim = sqlx::query(
-        "UPDATE vouchers SET used_count = used_count + 1
-         WHERE code_hash = ? AND used_count < max_devices AND (expires_at IS NULL OR expires_at > ?)",
+        crate::db::q("UPDATE vouchers SET used_count = used_count + 1
+         WHERE code_hash = ? AND used_count < max_devices AND (expires_at IS NULL OR expires_at > ?)"),
     )
     .bind(&v_hash)
     .bind(now_ts())
@@ -381,7 +381,7 @@ async fn authorize_guest(
     if claim.map(|r| r.rows_affected() > 0).unwrap_or(false) {
         type VoucherGrant = (i64, Option<i64>, Option<i64>, Option<i64>);
         let row: Option<VoucherGrant> = sqlx::query_as(
-            "SELECT duration_minutes, quota_mb, up_kbps, down_kbps FROM vouchers WHERE code_hash = ?",
+            crate::db::q("SELECT duration_minutes, quota_mb, up_kbps, down_kbps FROM vouchers WHERE code_hash = ?"),
         )
         .bind(&v_hash)
         .fetch_optional(&state.pool)
@@ -420,9 +420,9 @@ async fn authorize_guest(
     let Some(grant) = grant else {
         state.metrics.portal_auth_failed();
         warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
-        let exhausted: Option<i64> = sqlx::query_scalar(
+        let exhausted: Option<i64> = sqlx::query_scalar(crate::db::q(
             "SELECT COUNT(*) FROM vouchers WHERE code_hash = ? AND used_count >= max_devices",
-        )
+        ))
         .bind(&v_hash)
         .fetch_optional(&state.pool)
         .await
@@ -495,8 +495,8 @@ async fn authorize_guest(
     let now = now_ts();
     let expires = now + (grant.duration_minutes as i64 * 60);
     if let Err(e) = sqlx::query(
-        "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
-         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1', ?)",
+        crate::db::q("INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
+         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1', ?)"),
     )
     .bind(Uuid::new_v4().to_string())
     .bind(&form.client_mac)

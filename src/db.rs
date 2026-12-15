@@ -56,22 +56,48 @@ pub async fn init_db(db_path: &str) -> Result<DbPool> {
     init_db_from_url(&format!("sqlite://{db_path}?mode=rwc")).await
 }
 
+static DB_KIND: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Traduit les placeholders `?` (SQLite) en `$n` (PostgreSQL) selon le backend
+/// actif : le driver `Any` de sqlx ne fait pas cette conversion. La réécriture
+/// est purement syntaxique (ordre des paramètres inchangé, aucune donnée
+/// dynamique injectée).
+pub fn q(query: &'static str) -> sqlx::SqlStr {
+    if DB_KIND.get() == Some(&"postgres") {
+        let mut out = String::with_capacity(query.len() + 8);
+        let mut n = 1;
+        for c in query.chars() {
+            if c == '?' {
+                out.push('$');
+                out.push_str(&n.to_string());
+                n += 1;
+            } else {
+                out.push(c);
+            }
+        }
+        sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(out))
+    } else {
+        sqlx::SqlStr::from_static(query)
+    }
+}
+
 /// Ouvre une base depuis une URL : `sqlite://chemin` ou `postgres://…` (DATABASE_URL).
 /// Les pragmas SQLite sont posés à chaque nouvelle connexion du pool.
 pub async fn init_db_from_url(url: &str) -> Result<DbPool> {
     ensure_any_drivers();
     let is_sqlite = url.starts_with("sqlite");
+    let _ = DB_KIND.set(if is_sqlite { "sqlite" } else { "postgres" });
     let mut opts = AnyPoolOptions::new().max_connections(5);
     if is_sqlite {
         opts = opts.after_connect(|conn, _| {
             Box::pin(async move {
-                sqlx::query("PRAGMA journal_mode=WAL")
+                sqlx::query(crate::db::q("PRAGMA journal_mode=WAL"))
                     .execute(&mut *conn)
                     .await?;
-                sqlx::query("PRAGMA foreign_keys=ON")
+                sqlx::query(crate::db::q("PRAGMA foreign_keys=ON"))
                     .execute(&mut *conn)
                     .await?;
-                sqlx::query("PRAGMA busy_timeout=5000")
+                sqlx::query(crate::db::q("PRAGMA busy_timeout=5000"))
                     .execute(&mut *conn)
                     .await?;
                 Ok(())
@@ -93,6 +119,7 @@ pub async fn init_db_from_url(url: &str) -> Result<DbPool> {
 #[cfg(test)]
 pub async fn test_pool() -> DbPool {
     ensure_any_drivers();
+    let _ = DB_KIND.set("sqlite");
     AnyPoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -110,10 +137,10 @@ pub async fn get_setting(pool: &DbPool, key: &str) -> Option<String> {
 }
 
 pub async fn set_setting(pool: &DbPool, key: &str, value: &str) -> Result<()> {
-    sqlx::query(
+    sqlx::query(crate::db::q(
         "INSERT INTO settings (key, value, is_encrypted) VALUES (?, ?, 0)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
+    ))
     .bind(key)
     .bind(value)
     .execute(pool)
@@ -128,10 +155,10 @@ pub async fn set_setting_encrypted(
     master_key: &[u8; 32],
 ) -> Result<()> {
     let encrypted = crate::crypto::encrypt_secret(value, master_key)?;
-    sqlx::query(
+    sqlx::query(crate::db::q(
         "INSERT INTO settings (key, value, is_encrypted) VALUES (?, ?, 1)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_encrypted = 1",
-    )
+    ))
     .bind(key)
     .bind(&encrypted)
     .execute(pool)
@@ -144,13 +171,14 @@ pub async fn get_setting_decrypted(
     key: &str,
     master_key: &[u8; 32],
 ) -> Option<String> {
-    let (value, is_encrypted): (String, i64) =
-        sqlx::query_as("SELECT value, is_encrypted FROM settings WHERE key = ?")
-            .bind(key)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten()?;
+    let (value, is_encrypted): (String, i64) = sqlx::query_as(crate::db::q(
+        "SELECT value, is_encrypted FROM settings WHERE key = ?",
+    ))
+    .bind(key)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
     if is_encrypted == 1 {
         crate::crypto::decrypt_secret(&value, master_key).ok()
     } else {
@@ -165,7 +193,7 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
         loop {
             interval.tick().await;
             let cutoff = now_ts() - retention_extra_sec;
-            match sqlx::query("DELETE FROM sessions WHERE expires_at < ?")
+            match sqlx::query(crate::db::q("DELETE FROM sessions WHERE expires_at < ?"))
                 .bind(cutoff)
                 .execute(&pool)
                 .await
@@ -180,7 +208,7 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
                 _ => {}
             }
             let audit_cutoff = now_ts() - audit_retention_sec;
-            match sqlx::query("DELETE FROM audit_log WHERE ts < ?")
+            match sqlx::query(crate::db::q("DELETE FROM audit_log WHERE ts < ?"))
                 .bind(audit_cutoff)
                 .execute(&pool)
                 .await
@@ -194,10 +222,12 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
                 Err(e) => error!(error = %e, "Échec de la purge du journal d'audit"),
                 _ => {}
             }
-            match sqlx::query("DELETE FROM admin_sessions WHERE last_seen < ?")
-                .bind(now_ts() - 86400)
-                .execute(&pool)
-                .await
+            match sqlx::query(crate::db::q(
+                "DELETE FROM admin_sessions WHERE last_seen < ?",
+            ))
+            .bind(now_ts() - 86400)
+            .execute(&pool)
+            .await
             {
                 Ok(res) if res.rows_affected() > 0 => {
                     info!(
@@ -208,10 +238,12 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
                 Err(e) => error!(error = %e, "Échec de la purge des sessions admin"),
                 _ => {}
             }
-            match sqlx::query("DELETE FROM pending_authorizations WHERE expires_at < ?")
-                .bind(now_ts() - 86400)
-                .execute(&pool)
-                .await
+            match sqlx::query(crate::db::q(
+                "DELETE FROM pending_authorizations WHERE expires_at < ?",
+            ))
+            .bind(now_ts() - 86400)
+            .execute(&pool)
+            .await
             {
                 Ok(res) if res.rows_affected() > 0 => {
                     info!(
@@ -222,10 +254,12 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
                 Err(e) => error!(error = %e, "Échec de la purge des autorisations en attente"),
                 _ => {}
             }
-            match sqlx::query("DELETE FROM rate_limit WHERE window_start < ?")
-                .bind(now_ts() / RATE_LIMIT_WINDOW_SEC - 2)
-                .execute(&pool)
-                .await
+            match sqlx::query(crate::db::q(
+                "DELETE FROM rate_limit WHERE window_start < ?",
+            ))
+            .bind(now_ts() / RATE_LIMIT_WINDOW_SEC - 2)
+            .execute(&pool)
+            .await
             {
                 Ok(res) if res.rows_affected() > 0 => {
                     info!(
@@ -256,11 +290,11 @@ pub async fn rate_limit_hit(
     let now = now_ts();
     let window_start = now.div_euclid(window_sec);
     let key = format!("{namespace}:{identity}");
-    let count: Option<i64> = sqlx::query_scalar(
+    let count: Option<i64> = sqlx::query_scalar(crate::db::q(
         "INSERT INTO rate_limit (key, window_start, count) VALUES (?, ?, 1)
-         ON CONFLICT(key, window_start) DO UPDATE SET count = count + 1
+         ON CONFLICT(key, window_start) DO UPDATE SET count = rate_limit.count + 1
          RETURNING count",
-    )
+    ))
     .bind(&key)
     .bind(window_start)
     .fetch_one(pool)
