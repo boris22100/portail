@@ -22,6 +22,8 @@ pub struct AppConfig {
     pub syslog_host: Option<String>,
     pub webhook_url: Option<String>,
     pub webhook_token: Option<String>,
+    pub trust_proxy_headers: bool,
+    pub force_secure_cookies: bool,
 }
 
 impl AppConfig {
@@ -43,6 +45,18 @@ impl AppConfig {
             "12345678",
         ];
         let admin_user = env::var("ADMIN_USER").unwrap_or_else(|_| "admin".into());
+        {
+            let valid = !admin_user.is_empty()
+                && admin_user.len() <= 64
+                && admin_user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+            if !valid {
+                anyhow::bail!(
+                    "ADMIN_USER invalide : 1 à 64 caractères parmi [A-Za-z0-9._-] (utilisé dans l'URI otpauth et les journaux)"
+                );
+            }
+        }
         let admin_password = env::var("ADMIN_PASSWORD")
             .context("ADMIN_PASSWORD doit être défini explicitement : aucune valeur par défaut n'est acceptée en production")?;
         if admin_password.len() < 12 {
@@ -100,6 +114,12 @@ impl AppConfig {
             syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
             webhook_url: env::var("WEBHOOK_URL").ok().filter(|s| !s.is_empty()),
             webhook_token: env::var("WEBHOOK_TOKEN").ok().filter(|s| !s.is_empty()),
+            trust_proxy_headers: env::var("TRUST_PROXY_HEADERS")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+            force_secure_cookies: env::var("FORCE_SECURE_COOKIES")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
         })
     }
 }

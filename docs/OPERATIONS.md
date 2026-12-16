@@ -16,6 +16,8 @@ maître, collecte des journaux d'audit et variables de configuration.
 | `PORTAL_LISTEN` | `0.0.0.0:8080` | Écoute du portail invité |
 | `ADMIN_LISTEN` | `0.0.0.0:8081` | Écoute de l'administration (réseau privé / VPN uniquement) |
 | `ALLOWED_REDIRECT_HOSTS` | — | Liste d'hôtes autorisés pour la redirection post-connexion (aucune redirection externe si vide) |
+| `TRUST_PROXY_HEADERS` | `false` | ⚠️ À activer **uniquement** derrière un reverse proxy de confiance : lit alors `X-Forwarded-For` (IP du rate limiting et de l'audit) et `X-Forwarded-Proto` (flag `Secure` des cookies). Sinon l'adresse socket fait foi et les en-têtes forgés sont ignorés |
+| `FORCE_SECURE_COOKIES` | `false` | Force le flag `Secure` des cookies (utile si le proxy ne transmet pas `X-Forwarded-Proto: https`) |
 | `SYSLOG_HOST` | — | `hôte:port` d'un collecteur syslog UDP (RFC 3164) pour les événements d'audit |
 | `GDPR_RETENTION_EXTRA_SEC` | `3600` | Conservation supplémentaire des sessions après expiration |
 | `AUDIT_RETENTION_DAYS` | `365` | Rétention du journal d'audit (purge automatique) |
@@ -95,10 +97,14 @@ La clé maître protège les vouchers (SHA-256 + pepper) et chiffre les identifi
 
 ## Métriques et supervision
 
+- `GET :8081/healthz` : statut global (`ok`/`degraded`/`error`), base de données, état du
+  contrôleur UniFi, profondeur de la file d'attente. Sans authentification : à n'exposer que sur
+  le réseau d'administration (load balancer / orchestrateur).
 - `GET :8081/metrics` : exposition Prometheus (tentatives d'authentification ok/échec/rate-limit,
-  connexions admin, sessions actives). À scraper depuis le réseau d'administration uniquement.
-- `GET :8081/version` : version du binaire.
-- Healthcheck natif : `/captive-portal healthcheck` (utilisé par le conteneur).
+  connexions admin, sessions actives). Sans authentification : réseau d'administration uniquement.
+- `GET :8081/version` : version du binaire. Même exposition.
+- Healthcheck natif : `/captive-portal healthcheck` (utilisé par le conteneur) : portail joignable
+  **et** `/healthz` en 200.
 
 ## Limites connues
 

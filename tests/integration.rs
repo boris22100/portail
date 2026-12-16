@@ -18,6 +18,8 @@ fn test_config(master_key: [u8; 32]) -> AppConfig {
         db_path: String::new(),
         db_backend: "sqlite".into(),
         database_url: None,
+        trust_proxy_headers: false,
+        force_secure_cookies: false,
         portal_listen: "127.0.0.1:0".into(),
         admin_listen: "127.0.0.1:0".into(),
         master_key,

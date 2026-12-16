@@ -29,7 +29,7 @@ Crée un fichier `docker-compose.yml` :
 ```yaml
 services:
   captive-portal:
-    image: ghcr.io/boris22100/portail:0.1.0
+    image: ghcr.io/boris22100/portail:latest # épinglez la version (ex. :0.2.0) pour maîtriser vos mises à jour
     container_name: captive-portal
     restart: unless-stopped
     user: "65532:65532"

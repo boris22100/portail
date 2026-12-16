@@ -81,6 +81,18 @@ pub fn q(query: &'static str) -> sqlx::SqlStr {
     }
 }
 
+/// Backend actif : `true` si PostgreSQL (initialisé par `init_db_from_url`).
+pub fn on_postgres() -> bool {
+    DB_KIND.get() == Some(&"postgres")
+}
+
+/// Comme `q`, pour une requête construite dynamiquement (ex. suffixe
+/// `FOR UPDATE SKIP LOCKED`). L'appelant garantit qu'aucune donnée
+/// utilisateur n'est interpolée : utiliser des bind parameters sinon.
+pub fn q_dyn(query: String) -> sqlx::SqlStr {
+    sqlx::SqlSafeStr::into_sql_str(sqlx::AssertSqlSafe(query))
+}
+
 /// Ouvre une base depuis une URL : `sqlite://chemin` ou `postgres://…` (DATABASE_URL).
 /// Les pragmas SQLite sont posés à chaque nouvelle connexion du pool.
 pub async fn init_db_from_url(url: &str) -> Result<DbPool> {
@@ -128,7 +140,7 @@ pub async fn test_pool() -> DbPool {
 }
 
 pub async fn get_setting(pool: &DbPool, key: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+    sqlx::query_scalar::<_, String>(crate::db::q("SELECT value FROM settings WHERE key = ?"))
         .bind(key)
         .fetch_optional(pool)
         .await
