@@ -40,9 +40,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/guest/s/{site}/", get(show_portal))
         .route("/guest/s/{site}", get(show_portal))
         .route("/guest/s/{site}/authorize", post(authorize_guest))
+        .route("/guest/s/{site}/info", get(show_info))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src https:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
@@ -90,6 +91,214 @@ pub fn is_redirect_allowed(url: &str, allowed_hosts: &[String]) -> bool {
         Some(host) => allowed_hosts.iter().any(|a| a.eq_ignore_ascii_case(&host)),
         None => false,
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InfoEntry {
+    pub label: String,
+    pub url: String,
+}
+
+pub fn validate_http_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://")) && redirect_host(url).is_some()
+}
+
+pub fn parse_info_entries(raw: &str, max: usize) -> Result<Vec<InfoEntry>, String> {
+    let mut out = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if out.len() >= max {
+            return Err(format!("{max} entrées maximum."));
+        }
+        let Some((label, url)) = line.split_once('|') else {
+            return Err(
+                "Chaque ligne doit respecter le format « Libellé | https://exemple.fr ».".into(),
+            );
+        };
+        let label = label.trim();
+        let url = url.trim();
+        if label.is_empty() || label.chars().count() > 100 {
+            return Err("Chaque libellé doit contenir entre 1 et 100 caractères.".into());
+        }
+        if url.len() > 500 {
+            return Err("Chaque URL est limitée à 500 caractères.".into());
+        }
+        if !validate_http_url(url) {
+            return Err(format!("URL invalide (http ou https attendu) : {url}"));
+        }
+        out.push(InfoEntry {
+            label: label.into(),
+            url: url.into(),
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_info_json(raw: &str) -> Vec<InfoEntry> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+async fn shell_settings(state: &AppState) -> (String, String) {
+    let color = escape_html(
+        &get_setting(&state.pool, "primary_color")
+            .await
+            .unwrap_or_else(|| "#1d4ed8".into()),
+    );
+    let theme = get_setting(&state.pool, "portal_theme")
+        .await
+        .map(|t| {
+            if t == "bowiz" {
+                "portail".to_string()
+            } else {
+                t
+            }
+        })
+        .unwrap_or_else(|| "portail".into());
+    (theme, color)
+}
+
+async fn shell_page(state: &AppState, page_title: &str, body: &str) -> Html<String> {
+    let (theme, color) = shell_settings(state).await;
+    let title = escape_html(page_title);
+    let vars = theme_css(&theme, &color);
+    Html(format!(
+        r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+  {vars}
+  *{{box-sizing:border-box}}
+  body{{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1rem}}
+  .card{{background:var(--card);border:1px solid var(--border);padding:2rem;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.15);max-width:560px;width:100%}}
+  h1{{margin:0 0 .5rem;font-size:1.5rem}}
+  p.sub{{color:var(--muted);margin:0 0 1.5rem;font-size:.95rem;line-height:1.4}}
+  .actions{{display:flex;flex-direction:column;gap:.75rem}}
+  a.btn,button.btn{{display:block;text-align:center;padding:.85rem;border:0;border-radius:8px;background:var(--btn);color:var(--btn-text);font-size:1rem;font-weight:600;cursor:pointer;text-decoration:none}}
+  a.btn:focus-visible,button.btn:focus-visible{{outline:3px solid var(--btn);outline-offset:2px}}
+  p.intro{{line-height:1.5;font-size:.95rem;white-space:pre-line}}
+  figure{{margin:1.25rem 0}}
+  figure img{{max-width:100%;height:auto;border-radius:8px;border:1px solid var(--border)}}
+  figcaption{{font-size:.85rem;color:var(--muted);margin-top:.35rem}}
+  ul.links{{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:.6rem}}
+  footer{{margin-top:1.5rem;font-size:.8rem;color:var(--muted)}}
+</style>
+</head>
+<body>
+  <main class="card">
+{body}
+  </main>
+  <footer>Propulsé par Portail</footer>
+</body>
+</html>"#,
+        title = title,
+        vars = vars,
+        body = body,
+    ))
+}
+
+async fn render_landing(state: &AppState, site: &str, redir: &str) -> Option<Html<String>> {
+    let title = get_setting(&state.pool, "portal_title")
+        .await
+        .unwrap_or_else(|| "Accès Wi-Fi Invité".into());
+    let site_url = get_setting(&state.pool, "landing_site_url")
+        .await
+        .unwrap_or_default();
+    let site_label = get_setting(&state.pool, "landing_site_label")
+        .await
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Site de l'établissement".into());
+    let info_enabled = get_setting(&state.pool, "info_enabled").await.as_deref() == Some("true");
+
+    let mut buttons = Vec::new();
+    if is_redirect_allowed(redir, &state.config.allowed_redirect_hosts) {
+        buttons.push(format!(
+            "<a class=\"btn\" href=\"{}\" rel=\"noopener\">Continuer sur Internet</a>",
+            escape_html(redir)
+        ));
+    }
+    if validate_http_url(&site_url) {
+        buttons.push(format!(
+            "<a class=\"btn\" href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+            escape_html(&site_url),
+            escape_html(&site_label)
+        ));
+    }
+    if info_enabled {
+        buttons.push(format!(
+            "<a class=\"btn\" href=\"/guest/s/{}/info\">Informations &amp; activités</a>",
+            escape_html(site)
+        ));
+    }
+    if buttons.is_empty() {
+        return None;
+    }
+    let body = format!(
+        "    <h1>{}</h1>\n    <p class=\"sub\">Vous êtes connecté. Que souhaitez-vous faire ?</p>\n    <div class=\"actions\">\n      {}\n    </div>",
+        escape_html(&title),
+        buttons.join("\n      ")
+    );
+    Some(shell_page(state, &title, &body).await)
+}
+
+async fn show_info(State(state): State<Arc<AppState>>, Path(_site): Path<String>) -> Response {
+    if get_setting(&state.pool, "info_enabled").await.as_deref() != Some("true") {
+        return (
+            StatusCode::NOT_FOUND,
+            Html(
+                "<!DOCTYPE html><html lang=\"fr\"><body><h1>Page introuvable</h1></body></html>"
+                    .to_string(),
+            ),
+        )
+            .into_response();
+    }
+    let title = get_setting(&state.pool, "info_title")
+        .await
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Informations".into());
+    let intro = get_setting(&state.pool, "info_intro")
+        .await
+        .unwrap_or_default();
+    let links = parse_info_json(
+        &get_setting(&state.pool, "info_links")
+            .await
+            .unwrap_or_default(),
+    );
+    let images = parse_info_json(
+        &get_setting(&state.pool, "info_images")
+            .await
+            .unwrap_or_default(),
+    );
+
+    let mut body = format!("    <h1>{}</h1>\n", escape_html(&title));
+    if !intro.is_empty() {
+        body.push_str(&format!(
+            "    <p class=\"intro\">{}</p>\n",
+            escape_html(&intro)
+        ));
+    }
+    for img in &images {
+        body.push_str(&format!(
+            "    <figure><img src=\"{}\" alt=\"{}\" loading=\"lazy\" referrerpolicy=\"no-referrer\"><figcaption>{}</figcaption></figure>\n",
+            escape_html(&img.url),
+            escape_html(&img.label),
+            escape_html(&img.label)
+        ));
+    }
+    if !links.is_empty() {
+        body.push_str("    <ul class=\"links\">\n");
+        for link in &links {
+            body.push_str(&format!(
+                "      <li><a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">{}</a></li>\n",
+                escape_html(&link.url),
+                escape_html(&link.label)
+            ));
+        }
+        body.push_str("    </ul>\n");
+    }
+
+    shell_page(&state, &title, &body).await.into_response()
 }
 
 fn theme_css(theme: &str, primary_color: &str) -> String {
@@ -530,6 +739,11 @@ async fn authorize_guest(
     state.metrics.portal_auth_ok();
     info!(mac = %form.client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
 
+    if get_setting(&state.pool, "landing_enabled").await.as_deref() == Some("true") {
+        if let Some(page) = render_landing(&state, &site, &redir).await {
+            return page.into_response();
+        }
+    }
     if is_redirect_allowed(&redir, &state.config.allowed_redirect_hosts) {
         Redirect::to(&redir).into_response()
     } else {
@@ -586,5 +800,45 @@ mod tests {
             &allowed
         ));
         assert!(!is_redirect_allowed("/local", &allowed));
+    }
+
+    #[test]
+    fn test_validate_http_url() {
+        assert!(validate_http_url("https://monsite.fr"));
+        assert!(validate_http_url("http://monsite.fr/activites"));
+        assert!(!validate_http_url("javascript:alert(1)"));
+        assert!(!validate_http_url("ftp://monsite.fr"));
+        assert!(!validate_http_url("https://"));
+        assert!(!validate_http_url(""));
+    }
+
+    #[test]
+    fn test_parse_info_entries() {
+        let entries = parse_info_entries(
+            "Horaires | https://monsite.fr/horaires\n\nBar & restaurant | https://monsite.fr/bar",
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                InfoEntry {
+                    label: "Horaires".into(),
+                    url: "https://monsite.fr/horaires".into()
+                },
+                InfoEntry {
+                    label: "Bar & restaurant".into(),
+                    url: "https://monsite.fr/bar".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_info_entries_rejects_bad_format() {
+        assert!(parse_info_entries("pas de séparateur", 10).is_err());
+        assert!(parse_info_entries("Label | javascript:alert(1)", 10).is_err());
+        assert!(parse_info_entries(" | https://monsite.fr", 10).is_err());
+        assert!(parse_info_entries("A | https://a.fr\nB | https://b.fr", 1).is_err());
     }
 }

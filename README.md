@@ -10,6 +10,7 @@ Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les c
 - **Authentification** : mot de passe partagé (Argon2id) ou bons d'accès (vouchers).
 - **Administration** multi-comptes (`admin` / `observateur`), 2FA TOTP, journal d'audit, outils RGPD.
 - **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte.
+- **Accueil personnalisé** : après connexion, écran de choix (Internet / site de l'établissement / infos & activités) et page d'informations configurable — sans upload, images et médias par URL.
 - **SQLite** (défaut) ou **PostgreSQL** pour le multi-réplicas.
 - **RGPD** : zéro dépendance externe, minimisation des données, purge automatique.
 - **Accessibilité** : WCAG 2.1 AA vérifié en CI (pa11y).

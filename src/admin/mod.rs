@@ -138,6 +138,14 @@ pub struct SettingsForm {
     pub rgpd_notice: String,
     pub default_duration_min: u32,
     pub guest_password: Option<String>,
+    pub landing_enabled: Option<String>,
+    pub landing_site_url: String,
+    pub landing_site_label: String,
+    pub info_enabled: Option<String>,
+    pub info_title: String,
+    pub info_intro: String,
+    pub info_links: String,
+    pub info_images: String,
     pub _csrf: String,
 }
 
@@ -447,6 +455,11 @@ const BASE_STYLE: &str = r#"
   input,textarea,select{width:100%;padding:.6rem;margin-top:.3rem;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:1rem}
   input[type=color]{height:2.75rem;padding:.2rem}
   button{margin-top:1.1rem;padding:.7rem 1.3rem;background:var(--accent);color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer}
+  fieldset{border:1px solid var(--border);border-radius:8px;margin:1rem 0;padding:.75rem 1rem}
+  legend{font-weight:600;padding:0 .4rem}
+  label.chk{display:flex;gap:.6rem;align-items:flex-start;font-weight:400;margin-top:.85rem;cursor:pointer;line-height:1.4}
+  label.chk input{width:1.1rem;height:1.1rem;margin-top:.15rem;flex-shrink:0}
+  code{background:var(--input);border:1px solid var(--border);border-radius:4px;padding:.05rem .3rem;font-size:.85rem}
   table{width:100%;border-collapse:collapse;margin-top:1rem;font-size:.9rem}
   th,td{border:1px solid var(--border);padding:.5rem;text-align:left}
   nav{margin-bottom:1.5rem}
@@ -762,6 +775,47 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             .unwrap_or_else(|| "120".into()),
     );
 
+    let landing_enabled =
+        get_setting(&state.pool, "landing_enabled").await.as_deref() == Some("true");
+    let landing_url = escape_html(
+        &get_setting(&state.pool, "landing_site_url")
+            .await
+            .unwrap_or_default(),
+    );
+    let landing_label = escape_html(
+        &get_setting(&state.pool, "landing_site_label")
+            .await
+            .unwrap_or_default(),
+    );
+    let info_enabled = get_setting(&state.pool, "info_enabled").await.as_deref() == Some("true");
+    let info_title = escape_html(
+        &get_setting(&state.pool, "info_title")
+            .await
+            .unwrap_or_default(),
+    );
+    let info_intro = escape_html(
+        &get_setting(&state.pool, "info_intro")
+            .await
+            .unwrap_or_default(),
+    );
+    let entries_to_text = |raw: &str| -> String {
+        crate::portal::parse_info_json(raw)
+            .iter()
+            .map(|e| format!("{} | {}", e.label, e.url))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let info_links = escape_html(&entries_to_text(
+        &get_setting(&state.pool, "info_links")
+            .await
+            .unwrap_or_default(),
+    ));
+    let info_images = escape_html(&entries_to_text(
+        &get_setting(&state.pool, "info_images")
+            .await
+            .unwrap_or_default(),
+    ));
+
     let sel_light = if theme == "light" { "selected" } else { "" };
     let sel_dark = if theme == "dark" { "selected" } else { "" };
     let sel_portail = if theme == "portail" { "selected" } else { "" };
@@ -855,6 +909,34 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     </section>
 
     <section>
+      <h2>Page d'accueil connecté &amp; Infos établissement</h2>
+      <form method="post" action="/settings">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <fieldset>
+          <legend>Écran de choix après connexion</legend>
+          <label class="chk"><input type="checkbox" name="landing_enabled" value="true" {chk_landing}> Afficher un écran de choix après l'authentification (sinon redirection directe)</label>
+          <label for="l_url">URL du site de l'établissement (optionnel, http/https)</label>
+          <input id="l_url" type="url" name="landing_site_url" value="{landing_url}" maxlength="500" placeholder="https://mon-etablissement.fr">
+          <label for="l_label">Libellé du bouton du site (optionnel)</label>
+          <input id="l_label" type="text" name="landing_site_label" value="{landing_label}" maxlength="100" placeholder="Site de l'établissement">
+        </fieldset>
+        <fieldset>
+          <legend>Page « Informations &amp; activités »</legend>
+          <label class="chk"><input type="checkbox" name="info_enabled" value="true" {chk_info}> Publier la page d'informations (lien proposé sur l'écran de choix)</label>
+          <label for="i_title">Titre de la page</label>
+          <input id="i_title" type="text" name="info_title" value="{info_title}" maxlength="200">
+          <label for="i_intro">Texte de présentation (2000 caractères max)</label>
+          <textarea id="i_intro" name="info_intro" rows="4" maxlength="2000">{info_intro}</textarea>
+          <label for="i_links">Liens utiles (une ligne par lien : <code>Libellé | https://exemple.fr</code>, 10 max — vidéos et musiques : liens externes)</label>
+          <textarea id="i_links" name="info_links" rows="4" placeholder="Notre chaîne YouTube | https://www.youtube.com/@exemple">{info_links}</textarea>
+          <label for="i_images">Images (une ligne par image : <code>Description | https://exemple.fr/photo.jpg</code>, 10 max, hébergées sur vos propres serveurs)</label>
+          <textarea id="i_images" name="info_images" rows="4" placeholder="La piscine | https://mon-etablissement.fr/piscine.jpg">{info_images}</textarea>
+        </fieldset>
+        <button type="submit">Enregistrer</button>
+      </form>
+    </section>
+
+    <section>
       <h2>Session</h2>
       <form method="post" action="/logout">
         <input type="hidden" name="_csrf" value="{session_csrf}">
@@ -867,6 +949,14 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         nav = nav_html(&session.role),
         session_csrf = session.csrf,
         driver_status = driver_status,
+        chk_landing = if landing_enabled { "checked" } else { "" },
+        landing_url = landing_url,
+        landing_label = landing_label,
+        chk_info = if info_enabled { "checked" } else { "" },
+        info_title = info_title,
+        info_intro = info_intro,
+        info_links = info_links,
+        info_images = info_images,
     );
     Html(html).into_response()
 }
@@ -1447,13 +1537,46 @@ async fn save_settings(
     if form.portal_title.len() > 200
         || form.portal_subtitle.len() > 300
         || form.rgpd_notice.len() > 2000
+        || form.landing_site_url.len() > 500
+        || form.landing_site_label.chars().count() > 100
+        || form.info_title.chars().count() > 200
+        || form.info_intro.chars().count() > 2000
     {
         return html_error(
             StatusCode::BAD_REQUEST,
             "Requête invalide",
-            "Titre (200), sous-titre (300) et mention RGPD (2000) : longueurs maximales dépassées.",
+            "Titre (200), sous-titre (300), mention RGPD (2000), URL du site (500 caractères), libellé (100), titre de la page d'infos (200) et texte de présentation (2000) : longueurs maximales dépassées.",
         );
     }
+
+    let landing_url = form.landing_site_url.trim();
+    if !landing_url.is_empty() && !crate::portal::validate_http_url(landing_url) {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "URL invalide",
+            "L'URL du site de l'établissement doit commencer par http:// ou https://.",
+        );
+    }
+    let info_links = match crate::portal::parse_info_entries(&form.info_links, 10) {
+        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
+        Err(msg) => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Liens utiles invalides",
+                &escape_html(&msg),
+            );
+        }
+    };
+    let info_images = match crate::portal::parse_info_entries(&form.info_images, 10) {
+        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
+        Err(msg) => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Images invalides",
+                &escape_html(&msg),
+            );
+        }
+    };
 
     if theme != "portail" {
         match contrast_ratio_vs_white(&form.primary_color) {
@@ -1490,6 +1613,28 @@ async fn save_settings(
             "default_duration_min",
             &form.default_duration_min.to_string(),
         ),
+        (
+            "landing_enabled",
+            if form.landing_enabled.as_deref() == Some("true") {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        ("landing_site_url", landing_url),
+        ("landing_site_label", form.landing_site_label.trim()),
+        (
+            "info_enabled",
+            if form.info_enabled.as_deref() == Some("true") {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        ("info_title", form.info_title.trim()),
+        ("info_intro", form.info_intro.as_str()),
+        ("info_links", info_links.as_str()),
+        ("info_images", info_images.as_str()),
     ] {
         if let Err(e) = set_setting(&state.pool, key, value).await {
             error!(setting = key, error = %e, "Échec de l'enregistrement du réglage");
