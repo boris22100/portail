@@ -27,5 +27,5 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=builder /captive-portal /captive-portal
 
 USER 65532:65532
-EXPOSE 8080 8081
+EXPOSE 8080 8081 1812/udp
 ENTRYPOINT ["/captive-portal"]

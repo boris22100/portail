@@ -24,6 +24,19 @@ maître, collecte des journaux d'audit et variables de configuration.
 | `UNIFI_URL` / `UNIFI_USER` / `UNIFI_PASS` | — | Contrôleur UniFi. Premier démarrage : les variables chiffrées sont persistées en base ; ensuite la base suffit (supprimez les variables pour n'utiliser que la base) |
 | `UNIFI_IS_OS` | `true` | Contrôleur UniFi OS (`/api/auth/login`) ou classique |
 | `UNIFI_INSECURE_TLS` | `false` | ⚠️ Désactive la validation TLS du contrôleur (WARN au démarrage) |
+| `DRIVER` | auto | Constructeur actif : `unifi` (défaut si les variables UniFi sont présentes, sinon `none`), `omada`, `meraki`, `mist`, `aruba`, `catalyst`, `huawei`, `none` (mode DRY-RUN) |
+| `OMADA_URL` / `OMADA_CONTROLLER_ID` | — | TP-Link Omada : URL du contrôleur (ex. `https://omada.exemple.fr`) et identifiant OMADAC |
+| `OMADA_OPERATOR_NAME` / `OMADA_OPERATOR_PASSWORD` | — | TP-Link Omada : compte opérateur Hotspot dédié au portail |
+| `OMADA_INSECURE_TLS` | `false` | ⚠️ Désactive la validation TLS du contrôleur Omada (WARN au démarrage) |
+| `MERAKI_API_KEY` / `MERAKI_NETWORK_ID` | — | Cisco Meraki : clé API du dashboard et identifiant du réseau |
+| `MERAKI_SSID_NUMBER` | — | Cisco Meraki : numéro du SSID invité (0 à 14), splash « click-through » requis |
+| `MERAKI_BASE_URL` | `https://api.meraki.com/api/v1` | Cisco Meraki : URL de l'API dashboard (shift régional possible) |
+| `MIST_API_SECRET` / `MIST_WLAN_ID` | — | HPE Juniper Mist : secret du portail externe du WLAN invité et identifiant du WLAN |
+| `MIST_PORTAL_URL` | `https://portal.mist.com` | HPE Juniper Mist : URL du portail d'autorisation |
+| `ARUBA_AUTH_URL` | `https://securelogin.arubanetworks.com/auth/index.html/u` | HPE Aruba : URL du formulaire d'authentification externe |
+| `RADIUS_SECRET` | — | Clé partagée du serveur RADIUS intégré (obligatoire pour `aruba`, `catalyst`, `huawei`) |
+| `RADIUS_LISTEN` | `0.0.0.0:1812` | Écoute UDP du serveur RADIUS intégré (ouvrez le port depuis les NAS uniquement) |
+| `HUAWEI_AC_ENDPOINT` / `HUAWEI_SECRET` | — | Huawei : adresse `ip:port` de l'AC (Portal V2, port 2000 par défaut) et clé partagée Portal |
 
 ## Sauvegarde et restauration
 

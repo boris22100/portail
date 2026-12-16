@@ -84,10 +84,15 @@ pub async fn enqueue_pending_authorization(
     grant: &AuthGrant,
     expires_at: i64,
 ) {
+    let extras = if req.extras.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&req.extras).ok()
+    };
     let res = sqlx::query(
         crate::db::q("INSERT INTO pending_authorizations
-         (client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, created_at, expires_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+         (client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, created_at, expires_at, extras)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
     )
     .bind(&req.client_mac)
     .bind(&req.ap_mac)
@@ -98,6 +103,7 @@ pub async fn enqueue_pending_authorization(
     .bind(grant.quota_mb.map(|v| v as i64))
     .bind(now_ts())
     .bind(expires_at)
+    .bind(&extras)
     .execute(pool)
     .await;
     if let Err(e) = res {
@@ -127,6 +133,7 @@ pub fn spawn_driver_retry_task(
                 Option<i64>,
                 Option<i64>,
                 i64,
+                Option<String>,
             );
             for _ in 0..20 {
                 let claim_sql = if crate::db::on_postgres() {
@@ -137,7 +144,7 @@ pub fn spawn_driver_retry_task(
                            WHERE expires_at > ? AND (claimed_at IS NULL OR claimed_at < ? - 120)
                            ORDER BY created_at LIMIT 1 FOR UPDATE SKIP LOCKED
                          )
-                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at"
+                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at, extras"
                             .to_string(),
                     )
                 } else {
@@ -148,7 +155,7 @@ pub fn spawn_driver_retry_task(
                            WHERE expires_at > ? AND (claimed_at IS NULL OR claimed_at < ? - 120)
                            ORDER BY created_at LIMIT 1
                          )
-                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at"
+                         RETURNING id, client_mac, ap_mac, site, duration_minutes, up_kbps, down_kbps, quota_mb, expires_at, extras"
                             .to_string(),
                     )
                 };
@@ -159,13 +166,17 @@ pub fn spawn_driver_retry_task(
                     .fetch_optional(&pool)
                     .await
                     .unwrap_or(None);
-                let Some((id, mac, ap, site, dur, up, down, quota, _expires_at)) = row else {
+                let Some((id, mac, ap, site, dur, up, down, quota, _expires_at, extras)) = row
+                else {
                     break;
                 };
                 let req = GuestRequest {
                     client_mac: mac.clone(),
                     ap_mac: ap,
                     site: site.clone(),
+                    extras: extras
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or_default(),
                 };
                 let grant = AuthGrant {
                     duration_minutes: dur as u32,

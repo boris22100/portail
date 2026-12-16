@@ -2,15 +2,16 @@
 
 [![CI & Docker Release](https://github.com/boris22100/portail/actions/workflows/ci.yml/badge.svg)](https://github.com/boris22100/portail/actions/workflows/ci.yml)
 
-Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les contrôleurs **UniFi** (extensible à d'autres constructeurs). Binaire statique en image Docker `FROM scratch` (`amd64` + `arm64`), **0 CVE système**, administration **100 % française**.
+Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les contrôleurs et points d'accès **UniFi, TP-Link Omada, Cisco Meraki, Cisco Catalyst 9800, HPE Aruba, HPE Juniper Mist et Huawei**. Binaire statique en image Docker `FROM scratch` (`amd64` + `arm64`), **0 CVE système**, administration **100 % française**.
 
 ## Fonctionnalités
 
+- **Constructeurs supportés** : UniFi, TP-Link Omada, Cisco Meraki, Cisco Catalyst 9800, HPE Aruba, HPE Juniper Mist, Huawei — un driver par constructeur, sélectionné par la variable `DRIVER`.
 - **Portail invité** personnalisable : titre, couleur, 3 thèmes, page de connexion client bilingue (`fr`/`en`).
 - **Authentification** : mot de passe partagé (Argon2id) ou bons d'accès (vouchers).
-- **Administration** multi-comptes (`admin` / `observateur`), 2FA TOTP, journal d'audit, outils RGPD.
-- **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte.
+- **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte, **serveur RADIUS intégré** pour les constructeurs qui valident l'accès côté NAS (Aruba, Catalyst 9800, Huawei).
 - **Accueil personnalisé** : après connexion, écran de choix (Internet / site de l'établissement / infos & activités) et page d'informations configurable — sans upload, images et médias par URL.
+- **Administration** multi-comptes (`admin` / `observateur`), 2FA TOTP, journal d'audit, outils RGPD.
 - **SQLite** (défaut) ou **PostgreSQL** pour le multi-réplicas.
 - **RGPD** : zéro dépendance externe, minimisation des données, purge automatique.
 - **Accessibilité** : WCAG 2.1 AA vérifié en CI (pa11y).
@@ -40,7 +41,9 @@ services:
     environment:
       - ADMIN_USER=admin
       - ADMIN_PASSWORD=Utilisez-Un-Mot-De-Passe-Fort-Ici
-      # UniFi (laisser commenté pour le mode DRY-RUN)
+      # Constructeur : DRIVER=unifi (défaut), omada, meraki, mist, aruba, catalyst, huawei
+      # ou none (mode DRY-RUN). Voir le wiki pour les variables de chaque constructeur.
+      # - DRIVER=unifi
       # - UNIFI_URL=https://192.168.1.1
       # - UNIFI_USER=captive-api
       # - UNIFI_PASS=mot_de_passe_api
@@ -64,7 +67,7 @@ La documentation complète vit dans la **[wiki](https://github.com/boris22100/po
 | :--- | :--- |
 | [Installation](https://github.com/boris22100/portail/wiki/Installation) | Déploiement durci, PostgreSQL, mises à jour, healthcheck |
 | [Configuration](https://github.com/boris22100/portail/wiki/Configuration) | Toutes les variables d'environnement, réglages, plafonds |
-| [UniFi](https://github.com/boris22100/portail/wiki/UniFi) | Branchement au contrôleur, mode dégradé, autres constructeurs |
+| [Constructeurs](https://github.com/boris22100/portail/wiki/Constructeurs) | Branchement par constructeur : UniFi, Omada, Meraki, Catalyst 9800, Aruba, Mist, Huawei |
 | [Sécurité](https://github.com/boris22100/portail/wiki/Securite) | Modèle de menace, contre-mesures, chaîne CI |
 | [Exploitation](https://github.com/boris22100/portail/wiki/Exploitation) | Sauvegardes, rotation de clé, supervision, journaux |
 | [Accessibilité et RGPD](https://github.com/boris22100/portail/wiki/Accessibilite-et-RGPD) | WCAG 2.1 AA, minimisation, droits des personnes |
