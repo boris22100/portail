@@ -3,6 +3,25 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.5.1] - 2026-12-16
+
+### Corrigé
+Correctifs issus de l'audit de sécurité post-livraison 0.5.0 — les drivers Aruba, Catalyst 9800 et Huawei étaient **non fonctionnels de bout en bout** :
+
+- **RADIUS** : l'authenticateur de requête Access-Request est aléatoire côté NAS (RFC 2865 §3) et ne peut pas être revérifié par le serveur — la vérification MD5 rejetait **toutes** les requêtes des NAS légitimes. L'authentification du secret passe désormais par l'authenticateur de **réponse** (déjà conforme) ; test unitaire avec authenticateur de réponse vérifié.
+- **RADIUS** : la longueur d'attribut de la réponse omettait les 2 octets d'en-tête TLV (RFC 2865 §5) — les NAS réels décodaient `Session-Timeout` de façon erronée. Corrigé et couvert par un décodage TLV strict dans les tests.
+- **Handoff (Aruba, Catalyst 9800, Huawei)** : la session n'était **jamais persistée** (insertion placée après un `return` précoce) — le serveur RADIUS n'aurait jamais trouvé la session du client. L'insertion a lieu désormais avant l'écran de handoff.
+- **Handoff (Aruba, Catalyst 9800)** : la CSP `form-action 'self'` du portail **bloquait la soumission** du formulaire vers le contrôleur/AP. La page de handoff ajuste `form-action` à l'hôte cible (le reste de la politique est inchangé).
+- **MAC client** : seuls les formats `xx:xx:xx:xx:xx:xx` étaient acceptés — les redirections Aruba/Catalyst/Huawei envoient souvent `AA-BB-CC-DD-EE-FF` ou `AABBCCDDEEFF` (« Adresse MAC client invalide »). Tous les formats hexadécimaux à 12 chiffres sont acceptés et **normalisés en `aa:bb:cc:dd:ee:ff`** partout (sessions, drivers, RADIUS) — plus de divergence de casse entre session et requête RADIUS.
+- **Route Mist `POST /guest/s/{site}/login`** : exigeait le champ `code` (absent du formulaire Mist) → HTTP 422 sur toutes les redirections Mist. Formulaire dédié sans champ `code`, plafonné et **rate limité** comme le portail ; l'URL d'origine (`redirect_url`) est transmise au driver (le JWT Mist pointe désormais vers la page demandée par l'invité).
+
+### Ajouté
+- **driver_type dynamique** : les sessions enregistrent le constructeur réel (`aruba`, `catalyst`…) au lieu de `'unifi'` en dur.
+- **Handoff bilingue** : l'écran « Terminer la connexion » suit la langue du portail (`fr`/`en`, `PORTAL_LANGS`) au lieu d'être figé en français.
+- **Paramètres constructeurs plafonnés** : 24 paramètres max, 256 caractères par clé/valeur (anti-abus de la file de reprise et des champs cachés).
+- **RADIUS** : plafond de 64 réponses concurrently (au-delà, les paquets sont abandonnés — les NAS retransmettent) ; échange UDP Huawei déplacé hors du runtime async (`spawn_blocking`).
+- **Tests** : RADIUS accept/reject/authenticateur de réponse avec sessions réelles en base, handoff Aruba d'intégration (session + CSP), POST Mist sans `code`, formats MAC constructeurs, plafonds des extras.
+
 ## [0.5.0] - 2026-12-16
 
 ### Ajouté

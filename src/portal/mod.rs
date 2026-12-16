@@ -55,6 +55,17 @@ pub struct AuthForm {
     pub extras: std::collections::HashMap<String, String>,
 }
 
+/// Formulaire reçu de Mist sur `POST /guest/s/{site}/login` : sans champ
+/// `code` (la saisie vient après) ni consentement.
+#[derive(Deserialize)]
+pub struct RedirectForm {
+    pub client_mac: Option<String>,
+    pub ap_mac: Option<String>,
+    pub redirect_url: Option<String>,
+    #[serde(flatten)]
+    pub extras: std::collections::HashMap<String, String>,
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(|| async { (StatusCode::OK, "ok") }))
@@ -83,11 +94,11 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 pub fn is_valid_mac(mac: &str) -> bool {
-    let parts: Vec<&str> = mac.split(':').collect();
-    parts.len() == 6
-        && parts
-            .iter()
-            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    let hexonly: String = mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>();
+    hexonly.len() == 12 && hexonly.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 pub fn redirect_host(url: &str) -> Option<String> {
@@ -564,14 +575,33 @@ fn pick<'a>(first: Option<&'a String>, rest: &[Option<&'a String>]) -> Option<&'
         .find(|v| !v.is_empty())
 }
 
+/// Plafonds anti-abus des paramètres constructeurs : 24 paramètres max,
+/// 256 caractères par clé ou par valeur (les champs contrôlés — MAC, URL,
+/// switch_url… — restent en deçà ; l'excédent est ignoré).
+const EXTRAS_MAX_ENTRIES: usize = 24;
+const EXTRAS_MAX_LEN: usize = 256;
+
+pub fn cap_extras(
+    extras: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    extras
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && k.len() <= EXTRAS_MAX_LEN && v.len() <= EXTRAS_MAX_LEN)
+        .take(EXTRAS_MAX_ENTRIES)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 pub fn merge_extras(
     q: &std::collections::HashMap<String, String>,
     known: &[&str],
 ) -> std::collections::HashMap<String, String> {
-    q.iter()
+    let filtered: std::collections::HashMap<String, String> = q
+        .iter()
         .filter(|(k, v)| !known.contains(&k.as_str()) && !v.is_empty())
         .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
+        .collect();
+    cap_extras(&filtered)
 }
 
 async fn show_portal(
@@ -633,40 +663,51 @@ async fn show_portal(
 /// (champs ap_mac, client_mac…). On rend la même page de connexion.
 async fn show_portal_post(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(site): Path<String>,
     Query(lq): Query<LangQuery>,
     headers: HeaderMap,
-    Form(form): Form<AuthForm>,
-) -> impl IntoResponse {
+    Form(form): Form<RedirectForm>,
+) -> Response {
     let lang = PageLang::resolve(&headers, lq.lang.as_deref());
+    let ip = client_ip(&headers, addr, state.config.trust_proxy_headers);
+    if !crate::db::check_rate_limit(
+        &state.pool,
+        "portal-auth",
+        &ip,
+        10,
+        crate::db::RATE_LIMIT_WINDOW_SEC,
+    )
+    .await
+    {
+        state.metrics.portal_auth_rate_limited();
+        warn!(ip = %ip, "Trop de requêtes sur le portail, requête rejetée");
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html(format!(
+                "<!DOCTYPE html><html lang='{lang}'><head><meta charset='utf-8'><title>{title}</title></head><body style='font-family:sans-serif;text-align:center;padding:3rem'><main><h1>{title}</h1><p>{text}</p></main></body></html>",
+                lang = lang.strings.html_lang,
+                title = lang.strings.err_rate_limited_title,
+                text = lang.strings.err_rate_limited_text,
+            )),
+        )
+            .into_response();
+    }
     let ap = form.ap_mac.clone().unwrap_or_default();
     let url = form.redirect_url.clone().unwrap_or_default();
-    let mac = if form.client_mac.is_empty() {
-        "00:00:00:00:00:00".to_string()
-    } else {
-        form.client_mac.clone()
+    let mac = match form.client_mac.as_deref() {
+        Some(m) if !m.is_empty() => crate::radius::normalize_mac(m),
+        _ => "00:00:00:00:00:00".to_string(),
     };
-    let mut extras: std::collections::HashMap<String, String> = form
-        .extras
-        .iter()
-        .filter(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "code" | "consent" | "client_mac" | "ap_mac" | "redirect_url"
-            )
-        })
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if form
-        .ap_mac
-        .as_deref()
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-    {
+    let mut extras = cap_extras(&form.extras);
+    if !ap.is_empty() {
         extras.insert("ap_mac".into(), ap.clone());
     }
-    if !form.client_mac.is_empty() {
+    if !mac.is_empty() {
         extras.insert("client_mac".into(), mac.clone());
+    }
+    if !url.is_empty() {
+        extras.insert("redirect_url".into(), url.clone());
     }
     render_page(
         &state,
@@ -681,6 +722,7 @@ async fn show_portal_post(
         &lang,
     )
     .await
+    .into_response()
 }
 
 async fn authorize_guest(
@@ -718,7 +760,8 @@ async fn authorize_guest(
 
     let ap = form.ap_mac.clone().unwrap_or_default();
     let redir = form.redirect_url.clone().unwrap_or_default();
-    let auth_extras: std::collections::HashMap<String, String> = form
+    let client_mac = crate::radius::normalize_mac(&form.client_mac);
+    let filtered: std::collections::HashMap<String, String> = form
         .extras
         .iter()
         .filter(|(k, _)| {
@@ -729,13 +772,14 @@ async fn authorize_guest(
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let auth_extras = cap_extras(&filtered);
 
     if form.consent.as_deref() != Some("on") {
         return render_page(
             &state,
             PageParams {
                 site: &site,
-                mac: &form.client_mac,
+                mac: &client_mac,
                 ap: &ap,
                 url: &redir,
                 extras: &auth_extras,
@@ -746,12 +790,12 @@ async fn authorize_guest(
         .await
         .into_response();
     }
-    if !is_valid_mac(&form.client_mac) {
+    if !is_valid_mac(&client_mac) {
         return render_page(
             &state,
             PageParams {
                 site: &site,
-                mac: &form.client_mac,
+                mac: &client_mac,
                 ap: &ap,
                 url: &redir,
                 extras: &auth_extras,
@@ -817,7 +861,7 @@ async fn authorize_guest(
 
     let Some(grant) = grant else {
         state.metrics.portal_auth_failed();
-        warn!(mac = %form.client_mac, "Tentative d'authentification portail échouée");
+        warn!(mac = %client_mac, "Tentative d'authentification portail échouée");
         let exhausted: Option<i64> = sqlx::query_scalar(crate::db::q(
             "SELECT COUNT(*) FROM vouchers WHERE code_hash = ? AND used_count >= max_devices",
         ))
@@ -840,7 +884,7 @@ async fn authorize_guest(
             &state,
             PageParams {
                 site: &site,
-                mac: &form.client_mac,
+                mac: &client_mac,
                 ap: &ap,
                 url: &redir,
                 extras: &auth_extras,
@@ -852,17 +896,17 @@ async fn authorize_guest(
         .into_response();
     };
 
+    let req = GuestRequest {
+        client_mac: client_mac.clone(),
+        ap_mac: form.ap_mac.clone().filter(|s| !s.is_empty()),
+        site: site.clone(),
+        extras: auth_extras.clone(),
+    };
+
     if let Some(driver) = &state.driver {
-        let extras = auth_extras.clone();
-        let req = GuestRequest {
-            client_mac: form.client_mac.clone(),
-            ap_mac: form.ap_mac.filter(|s| !s.is_empty()),
-            site: site.clone(),
-            extras,
-        };
         if let Err(e) = driver.authorize(&req, &grant).await {
             let msg = e.to_string();
-            warn!(error = %msg, mac = %form.client_mac, "Erreur autorisation contrôleur Wi-Fi : passage en mode dégradé");
+            warn!(error = %msg, mac = %client_mac, "Erreur autorisation contrôleur Wi-Fi : passage en mode dégradé");
             if let Ok(mut h) = state.driver_health.lock() {
                 h.record_failure(&msg);
             }
@@ -870,7 +914,7 @@ async fn authorize_guest(
                 state.config.webhook_url.as_deref(),
                 state.config.webhook_token.as_deref(),
                 "driver_error",
-                serde_json::json!({"mac": form.client_mac, "site": site, "erreur": msg}),
+                serde_json::json!({"mac": client_mac, "site": site, "erreur": msg}),
             )
             .await;
             if auth_method == "voucher" {
@@ -889,7 +933,7 @@ async fn authorize_guest(
                 &state,
                 PageParams {
                     site: &site,
-                    mac: &form.client_mac,
+                    mac: &client_mac,
                     ap: &ap,
                     url: &redir,
                     extras: &auth_extras,
@@ -903,22 +947,20 @@ async fn authorize_guest(
         if let Ok(mut h) = state.driver_health.lock() {
             h.record_ok();
         }
-        if let Some(handoff) = driver.handoff(&req, &grant) {
-            return render_handoff(&state, handoff).await;
-        }
     } else {
-        warn!(mac = %form.client_mac, "Mode DRY-RUN : session validée localement");
+        warn!(mac = %client_mac, "Mode DRY-RUN : session validée localement");
     }
 
     let now = now_ts();
     let expires = now + (grant.duration_minutes as i64 * 60);
     if let Err(e) = sqlx::query(
         crate::db::q("INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
-         VALUES (?, ?, ?, 'unifi', ?, ?, ?, 'v1', ?)"),
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'v1', ?)"),
     )
     .bind(Uuid::new_v4().to_string())
-    .bind(&form.client_mac)
+    .bind(&client_mac)
     .bind(&ap)
+    .bind(state.config.driver.as_str())
     .bind(auth_method)
     .bind(now)
     .bind(expires)
@@ -926,11 +968,17 @@ async fn authorize_guest(
     .execute(&state.pool)
     .await
     {
-        error!(error = %e, mac = %form.client_mac, "Échec de la persistance de la session");
+        error!(error = %e, mac = %client_mac, "Échec de la persistance de la session");
     }
 
     state.metrics.portal_auth_ok();
-    info!(mac = %form.client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
+    info!(mac = %client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
+
+    if let Some(driver) = &state.driver {
+        if let Some(handoff) = driver.handoff(&req, &grant) {
+            return render_handoff(&state, &lang, handoff).await;
+        }
+    }
 
     if get_setting(&state.pool, "landing_enabled").await.as_deref() == Some("true") {
         if let Some(page) = render_landing(&state, &site, &redir).await {
@@ -955,13 +1003,22 @@ async fn authorize_guest(
 
 /// Écran de handoff navigateur (Mist, Catalyst 9800, Aruba) : redirection 302
 /// ou formulaire à soumettre d'un clic, sans JavaScript (CSP stricte).
-async fn render_handoff(state: &AppState, handoff: crate::drivers::Handoff) -> Response {
+///
+/// La CSP de la réponse autorise explicitement `form-action` vers l'hôte du
+/// contrôleur/NAS : la politique par défaut du routeur (`form-action 'self'`)
+/// bloquerait la soumission du formulaire vers l'équipement.
+async fn render_handoff(
+    state: &AppState,
+    lang: &PageLang,
+    handoff: crate::drivers::Handoff,
+) -> Response {
+    let strings = lang.strings;
     match handoff {
         crate::drivers::Handoff::Redirect(url) => {
             info!(url = %url, "Handoff navigateur : redirection constructeur");
             Redirect::to(&url).into_response()
         }
-        crate::drivers::Handoff::FormPost { url, fields, label } => {
+        crate::drivers::Handoff::FormPost { url, fields } => {
             let inputs = fields
                 .iter()
                 .map(|(k, v)| {
@@ -980,20 +1037,25 @@ async fn render_handoff(state: &AppState, handoff: crate::drivers::Handoff) -> R
             let vars = theme_css(&theme, &color);
             let body = format!(
                 r#"    <h1>{title}</h1>
-    <p class="sub">Dernière étape : validez pour finaliser votre connexion.</p>
+    <p class="sub">{text}</p>
     <form method="post" action="{action}">
         {inputs}
-        <button class="btn" type="submit">{label}</button>
+        <button class="btn" type="submit">{button}</button>
     </form>"#,
                 title = escape_html(&title),
+                text = strings.handoff_text,
                 action = escape_html(&url),
                 inputs = inputs,
-                label = escape_html(&label),
+                button = strings.handoff_button,
             );
             info!(url = %url, "Handoff navigateur : formulaire constructeur");
-            Html(format!(
+            let csp = format!(
+                "default-src 'none'; style-src 'unsafe-inline'; img-src https:; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
+                redirect_host(&url).unwrap_or_default()
+            );
+            let mut resp = Html(format!(
                 r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="{html_lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1014,14 +1076,21 @@ async fn render_handoff(state: &AppState, handoff: crate::drivers::Handoff) -> R
   <main class="card">
 {body}
   </main>
-  <footer>Propulsé par Portail</footer>
+  <footer>{footer}</footer>
 </body>
 </html>"#,
+                html_lang = strings.html_lang,
                 title = escape_html(&title),
                 vars = vars,
                 body = body,
+                footer = strings.footer,
             ))
-            .into_response()
+            .into_response();
+            if let Ok(v) = header::HeaderValue::from_str(&csp) {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, v);
+            }
+            resp
         }
     }
 }

@@ -658,3 +658,93 @@ async fn info_page_disabled_is_404_and_landing_falls_back() {
     assert!(page.contains("Vous avez maintenant accès à Internet"));
     assert!(!page.contains("Vous êtes connecté"));
 }
+
+#[tokio::test]
+async fn handoff_aruba_session_persistee_et_csp_form_action() {
+    let driver: std::sync::Arc<dyn captive_portal::drivers::CaptiveDriver> =
+        std::sync::Arc::new(captive_portal::drivers::aruba::ArubaDriver::new(None));
+    let db_path = std::env::temp_dir().join(format!("portail-test-{}.db", uuid::Uuid::new_v4()));
+    let pool = db::init_db(db_path.to_str().unwrap()).await.unwrap();
+    let mut config = test_config([7u8; 32]);
+    config.driver = "aruba".into();
+    admin::ensure_bootstrap_admin(&pool, &config.admin_user, &config.admin_password)
+        .await
+        .unwrap();
+    let state = Arc::new(AppState {
+        pool,
+        config,
+        driver: Some(driver),
+        driver_health: Arc::new(std::sync::Mutex::new(
+            captive_portal::notify::DriverHealth::default(),
+        )),
+        syslog: None,
+        metrics: Metrics::default(),
+    });
+    let app = TestApp {
+        admin: admin::router(state.clone()),
+        portal: portal::router(state.clone()),
+        state,
+    };
+
+    let pwd_hash = captive_portal::crypto::hash_password("mot-de-passe-invite-solide").unwrap();
+    db::set_setting(&app.state.pool, "guest_password_hash", &pwd_hash)
+        .await
+        .unwrap();
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            "client_mac=AA-BB-CC-DD-EE-FF&code=mot-de-passe-invite-solide&consent=on",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csp = resp
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        csp.contains("form-action 'self' securelogin.arubanetworks.com"),
+        "CSP sans form-action handoff : {csp}"
+    );
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Terminer la connexion"));
+    assert!(page.contains("action=\"https://securelogin.arubanetworks.com/auth/index.html/u\""));
+
+    let sessions: i64 = sqlx::query_scalar(db::q_dyn(
+        "SELECT COUNT(*) FROM sessions WHERE client_mac = 'aa:bb:cc:dd:ee:ff' AND driver_type = 'aruba'"
+            .to_string(),
+    ))
+    .fetch_one(&app.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sessions, 1,
+        "session persistée AVANT le handoff (MAC normalisée)"
+    );
+}
+
+#[tokio::test]
+async fn mist_login_post_sans_code_rend_la_page() {
+    let app = setup().await;
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/login",
+            None,
+            "client_mac=AA:BB:CC:DD:EE:FF&ap_mac=ap-mist-1&redirect_url=https://exemple.fr/apres",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("name=\"client_mac\""));
+    assert!(page.contains("https://exemple.fr/apres"));
+}
