@@ -1,4 +1,4 @@
-# Politique de sécurité — BoWiz Portail
+# Politique de sécurité — Portail
 
 ## Signaler une vulnérabilité
 

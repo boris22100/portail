@@ -61,7 +61,7 @@ pub async fn send_webhook(
     };
     let mut req = client
         .post(url)
-        .header("X-BoWiz-Event", event)
+        .header("X-Portail-Event", event)
         .json(&payload);
     if let Some(token) = webhook_token.filter(|t| !t.is_empty()) {
         req = req.bearer_auth(token);

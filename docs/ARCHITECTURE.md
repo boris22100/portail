@@ -2,7 +2,7 @@
 
 ## Vue d'ensemble
 
-BoWiz Portail est un serveur de portail captif externe pour contrôleurs UniFi, écrit en Rust
+Portail est un serveur de portail captif externe pour contrôleurs UniFi, écrit en Rust
 (axum + Tokio), packagé en binaire statique musl dans une image `FROM scratch`.
 
 ```
