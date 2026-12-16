@@ -526,3 +526,117 @@ async fn login_with_totp_required() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(cookie_value(resp.headers(), "admin_session").is_some());
 }
+
+#[tokio::test]
+async fn landing_and_info_pages() {
+    let app = setup().await;
+
+    let pwd_hash = captive_portal::crypto::hash_password("mot-de-passe-invite-solide").unwrap();
+    db::set_setting(&app.state.pool, "guest_password_hash", &pwd_hash)
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "landing_enabled", "true")
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "landing_site_url", "https://monsite.fr")
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "landing_site_label", "Notre site")
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "info_enabled", "true")
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "info_title", "Infos & activités")
+        .await
+        .unwrap();
+    db::set_setting(
+        &app.state.pool,
+        "info_intro",
+        "Bienvenue ! Voici nos horaires.",
+    )
+    .await
+    .unwrap();
+    db::set_setting(
+        &app.state.pool,
+        "info_links",
+        r#"[{"label":"Notre chaîne","url":"https://www.youtube.com/@exemple"}]"#,
+    )
+    .await
+    .unwrap();
+    db::set_setting(
+        &app.state.pool,
+        "info_images",
+        r#"[{"label":"La piscine","url":"https://monsite.fr/piscine.jpg"}]"#,
+    )
+    .await
+    .unwrap();
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            "client_mac=aa:bb:cc:dd:ee:ff&code=mot-de-passe-invite-solide&consent=on&redirect_url=https%3A%2F%2Fmonsite.fr%2Faccueil",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Vous êtes connecté"));
+    assert!(page.contains("Continuer sur Internet"));
+    assert!(page.contains("https://monsite.fr"));
+    assert!(page.contains("Notre site"));
+    assert!(page.contains("/guest/s/default/info"));
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(get("/guest/s/default/info", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let info = body_text(resp.into_body()).await;
+    assert!(info.contains("Infos &amp; activités"));
+    assert!(info.contains("Bienvenue ! Voici nos horaires."));
+    assert!(info.contains("https://www.youtube.com/@exemple"));
+    assert!(info.contains("https://monsite.fr/piscine.jpg"));
+    assert!(info.contains("alt=\"La piscine\""));
+}
+
+#[tokio::test]
+async fn info_page_disabled_is_404_and_landing_falls_back() {
+    let app = setup().await;
+
+    let pwd_hash = captive_portal::crypto::hash_password("mot-de-passe-invite-solide").unwrap();
+    db::set_setting(&app.state.pool, "guest_password_hash", &pwd_hash)
+        .await
+        .unwrap();
+    db::set_setting(&app.state.pool, "landing_enabled", "true")
+        .await
+        .unwrap();
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(get("/guest/s/default/info", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            "client_mac=aa:bb:cc:dd:ee:ff&code=mot-de-passe-invite-solide&consent=on",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Vous avez maintenant accès à Internet"));
+    assert!(!page.contains("Vous êtes connecté"));
+}

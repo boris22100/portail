@@ -3,6 +3,16 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.4.0] - 2026-12-16
+
+### Ajouté
+- **Écran de choix après connexion** (optionnel, activable dans les réglages) : après l'authentification, l'invité voit une page « Vous êtes connecté » proposant **Continuer sur Internet** (URL d'origine si autorisée), **le site de l'établissement** (URL et libellé configurables) et **Informations & activités**. Désactivé par défaut : comportement inchangé (redirection directe).
+- **Page « Informations & activités »** (`/guest/s/{site}/info`, français) : titre, texte de présentation, **images par URL** (hébergées par l'établissement, 10 max) et **liens utiles** (10 max — vidéos et musiques en liens externes, pas d'upload ni de tiers embarqué). Désactivable (404).
+- Nouvelle section « Page d'accueil connecté & Infos établissement » dans les réglages de l'administration, avec validation serveur (URL http/https, 10 entrées max, libellés ≤ 100, URL ≤ 500 caractères).
+
+### Sécurité
+- CSP du portail : `img-src https:` ajouté (nécessaire aux images configurées de la page d'informations) ; le reste de la politique est inchangé et l'administration n'est pas concernée.
+
 ## [0.3.0] - 2026-12-16
 
 ### Renommé
