@@ -1,4 +1,4 @@
-# BoWiz Portail
+# Portail
 
 [![CI & Docker Release](https://github.com/boris22100/portail/actions/workflows/ci.yml/badge.svg)](https://github.com/boris22100/portail/actions/workflows/ci.yml)
 

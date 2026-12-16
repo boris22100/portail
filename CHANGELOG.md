@@ -3,6 +3,13 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Renommé
+- Le projet s'appelle désormais **Portail** (anciennement « BoWiz Portail ») : titres de l'interface, pied de page du portail, émetteur TOTP, endpoint `/version`, documentation.
+- En-tête de webhook `X-BoWiz-Event` renommé en `X-Portail-Event`.
+- Thème du portail « BoWiz » renommé **Portail** (clé `portail`) ; les réglages existants stockant l'ancienne clé `bowiz` restent lus sans intervention.
+
 ## [0.2.0] - 2026-12-15
 
 ### Sécurité

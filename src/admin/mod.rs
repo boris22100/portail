@@ -354,7 +354,7 @@ fn html_error(status: StatusCode, title: &str, message: &str) -> Response {
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} - BoWiz Portail</title>
+<title>{title} - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -391,7 +391,7 @@ fn confirm_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} - BoWiz Portail</title>
+<title>{title} - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -482,12 +482,12 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Connexion - BoWiz Portail</title>
+<title>Connexion - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
   <main>
-    <h1>Administration BoWiz Portail</h1>
+    <h1>Administration Portail</h1>
     <form method="post" action="/login">
       <input type="hidden" name="_csrf" value="{token}">
       <label for="user">Identifiant</label>
@@ -738,7 +738,14 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     );
     let theme = get_setting(&state.pool, "portal_theme")
         .await
-        .unwrap_or_else(|| "bowiz".into());
+        .map(|t| {
+            if t == "bowiz" {
+                "portail".to_string()
+            } else {
+                t
+            }
+        })
+        .unwrap_or_else(|| "portail".into());
     let color = escape_html(
         &get_setting(&state.pool, "primary_color")
             .await
@@ -757,7 +764,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 
     let sel_light = if theme == "light" { "selected" } else { "" };
     let sel_dark = if theme == "dark" { "selected" } else { "" };
-    let sel_bowiz = if theme == "bowiz" { "selected" } else { "" };
+    let sel_portail = if theme == "portail" { "selected" } else { "" };
 
     let active_sessions: i64 = sqlx::query_scalar(crate::db::q(
         "SELECT COUNT(*) FROM sessions WHERE expires_at > ?",
@@ -796,13 +803,13 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Admin - BoWiz Portail</title>
+<title>Admin - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
   <main>
     {nav}
-    <h1>Administration BoWiz Portail</h1>
+    <h1>Administration Portail</h1>
     <p>Sessions actives : <strong>{active_sessions}</strong></p>
     <p>{driver_status}</p>
 
@@ -831,7 +838,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <input id="p_sub" type="text" name="portal_subtitle" value="{subtitle}">
         <label for="p_theme">Thème du portail</label>
         <select id="p_theme" name="portal_theme">
-          <option value="bowiz" {sel_bowiz}>BoWiz (Sombre &amp; Émeraude)</option>
+          <option value="portail" {sel_portail}>Portail (Sombre &amp; Émeraude)</option>
           <option value="light" {sel_light}>Clair</option>
           <option value="dark" {sel_dark}>Sombre</option>
         </select>
@@ -1005,7 +1012,7 @@ async fn privacy_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RGPD - BoWiz Portail</title>
+<title>RGPD - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -1098,7 +1105,7 @@ async fn vouchers_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Vouchers - BoWiz Portail</title>
+<title>Vouchers - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -1218,7 +1225,7 @@ async fn sessions_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Sessions - BoWiz Portail</title>
+<title>Sessions - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -1344,7 +1351,7 @@ async fn audit_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Audit - BoWiz Portail</title>
+<title>Audit - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -1433,8 +1440,8 @@ async fn save_settings(
         );
     }
     let theme = match form.portal_theme.as_str() {
-        "light" | "dark" | "bowiz" => form.portal_theme.as_str(),
-        _ => "bowiz",
+        "light" | "dark" | "portail" => form.portal_theme.as_str(),
+        _ => "portail",
     };
 
     if form.portal_title.len() > 200
@@ -1448,7 +1455,7 @@ async fn save_settings(
         );
     }
 
-    if theme != "bowiz" {
+    if theme != "portail" {
         match contrast_ratio_vs_white(&form.primary_color) {
             Some(ratio) if ratio >= 4.5 => {}
             Some(ratio) => {
@@ -1817,7 +1824,7 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Utilisateurs - BoWiz Portail</title>
+<title>Utilisateurs - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -2227,7 +2234,7 @@ async fn totp_setup_page(
         .map(|c| String::from_utf8_lossy(c).to_string())
         .collect::<Vec<_>>()
         .join(" ");
-    let issuer = "BoWiz%20Portail";
+    let issuer = "Portail";
     let otpauth = format!(
         "otpauth://totp/{issuer}:{}?secret={secret}&issuer={issuer}&digits=6&period=30",
         urlencode_component(username)
@@ -2240,7 +2247,7 @@ async fn totp_setup_page(
 <html lang="fr">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>2FA - BoWiz Portail</title>
+<title>2FA - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
 <body>
@@ -2366,7 +2373,7 @@ async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
 
 async fn version_endpoint() -> Response {
     let body = format!(
-        "{{\"name\":\"BoWiz Portail\",\"version\":\"{}\"}}",
+        "{{\"name\":\"Portail\",\"version\":\"{}\"}}",
         env!("CARGO_PKG_VERSION")
     );
     (
