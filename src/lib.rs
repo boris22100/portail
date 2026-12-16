@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod metrics;
 pub mod notify;
 pub mod portal;
+pub mod radius;
 pub mod ratelimit;
 
 use std::sync::Arc;

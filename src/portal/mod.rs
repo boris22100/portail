@@ -23,6 +23,23 @@ pub struct PortalQuery {
     pub id: Option<String>,
     pub ap: Option<String>,
     pub url: Option<String>,
+    /// Alias constructeurs : MAC client (client_mac, mac, id).
+    pub client_mac: Option<String>,
+    pub mac: Option<String>,
+    /// Alias constructeurs : MAC de l'AP / du NAS (ap_mac, apMac).
+    pub ap_mac: Option<String>,
+    #[serde(rename = "apMac")]
+    pub ap_mac_camel: Option<String>,
+    /// Alias constructeurs : URL d'origine (redirect, orig_url, redirectUrl, url).
+    pub redirect: Option<String>,
+    #[serde(rename = "orig_url")]
+    pub orig_url: Option<String>,
+    #[serde(rename = "redirectUrl")]
+    pub redirect_url_q: Option<String>,
+    /// Paramètres constructeurs additionnels (clientIp, ssidName, radioId,
+    /// switch_url, wlan_id…), transférés tels quels au driver.
+    #[serde(flatten)]
+    pub extras: std::collections::HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +49,10 @@ pub struct AuthForm {
     pub redirect_url: Option<String>,
     pub code: String,
     pub consent: Option<String>,
+    /// Paramètres constructeurs additionnels (champs cachés du formulaire),
+    /// transférés tels quels au driver.
+    #[serde(flatten)]
+    pub extras: std::collections::HashMap<String, String>,
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -40,6 +61,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/guest/s/{site}/", get(show_portal))
         .route("/guest/s/{site}", get(show_portal))
         .route("/guest/s/{site}/authorize", post(authorize_guest))
+        .route("/guest/s/{site}/login", post(show_portal_post))
         .route("/guest/s/{site}/info", get(show_info))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
@@ -353,15 +375,28 @@ fn lang_query_string(mac: &str, ap: &str, url: &str) -> String {
     qs.join("&")
 }
 
+/// Paramètres d'affichage de la page de connexion, tous constructeurs.
+pub struct PageParams<'a> {
+    pub site: &'a str,
+    pub mac: &'a str,
+    pub ap: &'a str,
+    pub url: &'a str,
+    pub extras: &'a std::collections::HashMap<String, String>,
+}
+
 async fn render_page(
     state: &AppState,
-    site: &str,
-    mac: &str,
-    ap: &str,
-    url: &str,
+    params: PageParams<'_>,
     error_msg: Option<&str>,
     lang: &PageLang,
 ) -> Html<String> {
+    let PageParams {
+        site,
+        mac,
+        ap,
+        url,
+        extras,
+    } = params;
     let strings = lang.strings;
     let base_qs = lang_query_string(mac, ap, url);
     let switcher = if lang.enabled.len() > 1 {
@@ -428,6 +463,18 @@ async fn render_page(
             )
         })
         .unwrap_or_default();
+    let extras_html = extras
+        .iter()
+        .filter(|(k, _)| k.as_str() != "redirect_url")
+        .map(|(k, v)| {
+            format!(
+                "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                escape_html(k),
+                escape_html(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n      ");
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -464,6 +511,7 @@ async fn render_page(
       <input type="hidden" name="client_mac" value="{mac}">
       <input type="hidden" name="ap_mac" value="{ap}">
       <input type="hidden" name="redirect_url" value="{url}">
+      {extras_html}
       <label class="field-label" for="code">{label_code}</label>
       <input id="code" type="text" name="code" required autocomplete="off">
       <label class="rgpd" for="consent">
@@ -481,6 +529,7 @@ async fn render_page(
         mac = escape_html(mac),
         ap = escape_html(ap),
         url = escape_html(url),
+        extras_html = extras_html,
         html_lang = strings.html_lang,
         label_code = strings.label_code,
         submit = strings.submit,
@@ -504,6 +553,27 @@ fn resolved_strings(
     crate::i18n::catalog(crate::i18n::resolve(enabled, q_lang, accept))
 }
 
+/// Normalise les paramètres de redirection du contrôleur, tous constructeurs :
+/// la MAC client, la MAC de l'AP et l'URL d'origine portent des noms
+/// différents selon les fabricants (id/mac/client_mac, ap/apMac/ap_mac,
+/// url/redirect/redirectUrl/orig_url).
+fn pick<'a>(first: Option<&'a String>, rest: &[Option<&'a String>]) -> Option<&'a String> {
+    first
+        .into_iter()
+        .chain(rest.iter().copied().flatten())
+        .find(|v| !v.is_empty())
+}
+
+pub fn merge_extras(
+    q: &std::collections::HashMap<String, String>,
+    known: &[&str],
+) -> std::collections::HashMap<String, String> {
+    q.iter()
+        .filter(|(k, v)| !known.contains(&k.as_str()) && !v.is_empty())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 async fn show_portal(
     State(state): State<Arc<AppState>>,
     Path(site): Path<String>,
@@ -512,10 +582,105 @@ async fn show_portal(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let lang = PageLang::resolve(&headers, lq.lang.as_deref());
-    let mac = q.id.unwrap_or_else(|| "00:00:00:00:00:00".into());
-    let ap = q.ap.unwrap_or_default();
-    let url = q.url.unwrap_or_default();
-    render_page(&state, &site, &mac, &ap, &url, None, &lang).await
+    let mac = pick(q.id.as_ref(), &[q.client_mac.as_ref(), q.mac.as_ref()])
+        .cloned()
+        .unwrap_or_else(|| "00:00:00:00:00:00".into());
+    let ap = pick(q.ap.as_ref(), &[q.ap_mac.as_ref(), q.ap_mac_camel.as_ref()])
+        .cloned()
+        .unwrap_or_default();
+    let url = pick(
+        q.url.as_ref(),
+        &[
+            q.redirect.as_ref(),
+            q.orig_url.as_ref(),
+            q.redirect_url_q.as_ref(),
+        ],
+    )
+    .cloned()
+    .unwrap_or_default();
+    let extras = merge_extras(
+        &q.extras,
+        &[
+            "id",
+            "ap",
+            "url",
+            "lang",
+            "client_mac",
+            "mac",
+            "ap_mac",
+            "apMac",
+            "redirect",
+            "orig_url",
+            "redirectUrl",
+        ],
+    );
+    render_page(
+        &state,
+        PageParams {
+            site: &site,
+            mac: &mac,
+            ap: &ap,
+            url: &url,
+            extras: &extras,
+        },
+        None,
+        &lang,
+    )
+    .await
+}
+
+/// Juniper Mist poste la redirection du portail externe en formulaire
+/// (champs ap_mac, client_mac…). On rend la même page de connexion.
+async fn show_portal_post(
+    State(state): State<Arc<AppState>>,
+    Path(site): Path<String>,
+    Query(lq): Query<LangQuery>,
+    headers: HeaderMap,
+    Form(form): Form<AuthForm>,
+) -> impl IntoResponse {
+    let lang = PageLang::resolve(&headers, lq.lang.as_deref());
+    let ap = form.ap_mac.clone().unwrap_or_default();
+    let url = form.redirect_url.clone().unwrap_or_default();
+    let mac = if form.client_mac.is_empty() {
+        "00:00:00:00:00:00".to_string()
+    } else {
+        form.client_mac.clone()
+    };
+    let mut extras: std::collections::HashMap<String, String> = form
+        .extras
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "code" | "consent" | "client_mac" | "ap_mac" | "redirect_url"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if form
+        .ap_mac
+        .as_deref()
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        extras.insert("ap_mac".into(), ap.clone());
+    }
+    if !form.client_mac.is_empty() {
+        extras.insert("client_mac".into(), mac.clone());
+    }
+    render_page(
+        &state,
+        PageParams {
+            site: &site,
+            mac: &mac,
+            ap: &ap,
+            url: &url,
+            extras: &extras,
+        },
+        None,
+        &lang,
+    )
+    .await
 }
 
 async fn authorize_guest(
@@ -553,14 +718,28 @@ async fn authorize_guest(
 
     let ap = form.ap_mac.clone().unwrap_or_default();
     let redir = form.redirect_url.clone().unwrap_or_default();
+    let auth_extras: std::collections::HashMap<String, String> = form
+        .extras
+        .iter()
+        .filter(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "code" | "consent" | "client_mac" | "ap_mac" | "redirect_url"
+            )
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     if form.consent.as_deref() != Some("on") {
         return render_page(
             &state,
-            &site,
-            &form.client_mac,
-            &ap,
-            &redir,
+            PageParams {
+                site: &site,
+                mac: &form.client_mac,
+                ap: &ap,
+                url: &redir,
+                extras: &auth_extras,
+            },
             Some(strings.err_consent),
             &lang,
         )
@@ -570,10 +749,13 @@ async fn authorize_guest(
     if !is_valid_mac(&form.client_mac) {
         return render_page(
             &state,
-            &site,
-            &form.client_mac,
-            &ap,
-            &redir,
+            PageParams {
+                site: &site,
+                mac: &form.client_mac,
+                ap: &ap,
+                url: &redir,
+                extras: &auth_extras,
+            },
             Some(strings.err_bad_mac),
             &lang,
         )
@@ -656,10 +838,13 @@ async fn authorize_guest(
         }
         return render_page(
             &state,
-            &site,
-            &form.client_mac,
-            &ap,
-            &redir,
+            PageParams {
+                site: &site,
+                mac: &form.client_mac,
+                ap: &ap,
+                url: &redir,
+                extras: &auth_extras,
+            },
             Some(strings.err_bad_code),
             &lang,
         )
@@ -668,10 +853,12 @@ async fn authorize_guest(
     };
 
     if let Some(driver) = &state.driver {
+        let extras = auth_extras.clone();
         let req = GuestRequest {
             client_mac: form.client_mac.clone(),
             ap_mac: form.ap_mac.filter(|s| !s.is_empty()),
             site: site.clone(),
+            extras,
         };
         if let Err(e) = driver.authorize(&req, &grant).await {
             let msg = e.to_string();
@@ -700,10 +887,13 @@ async fn authorize_guest(
                 .await;
             return render_page(
                 &state,
-                &site,
-                &form.client_mac,
-                &ap,
-                &redir,
+                PageParams {
+                    site: &site,
+                    mac: &form.client_mac,
+                    ap: &ap,
+                    url: &redir,
+                    extras: &auth_extras,
+                },
                 Some(strings.err_degraded),
                 &lang,
             )
@@ -713,8 +903,11 @@ async fn authorize_guest(
         if let Ok(mut h) = state.driver_health.lock() {
             h.record_ok();
         }
+        if let Some(handoff) = driver.handoff(&req, &grant) {
+            return render_handoff(&state, handoff).await;
+        }
     } else {
-        warn!(mac = %form.client_mac, "Mode DRY-RUN (UNIFI_URL non configuré) : session validée localement");
+        warn!(mac = %form.client_mac, "Mode DRY-RUN : session validée localement");
     }
 
     let now = now_ts();
@@ -757,6 +950,79 @@ async fn authorize_guest(
             text = strings.connected_text,
         ))
         .into_response()
+    }
+}
+
+/// Écran de handoff navigateur (Mist, Catalyst 9800, Aruba) : redirection 302
+/// ou formulaire à soumettre d'un clic, sans JavaScript (CSP stricte).
+async fn render_handoff(state: &AppState, handoff: crate::drivers::Handoff) -> Response {
+    match handoff {
+        crate::drivers::Handoff::Redirect(url) => {
+            info!(url = %url, "Handoff navigateur : redirection constructeur");
+            Redirect::to(&url).into_response()
+        }
+        crate::drivers::Handoff::FormPost { url, fields, label } => {
+            let inputs = fields
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
+                        escape_html(k),
+                        escape_html(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n        ");
+            let (theme, color) = shell_settings(state).await;
+            let title = get_setting(&state.pool, "portal_title")
+                .await
+                .unwrap_or_else(|| "Accès Wi-Fi Invité".into());
+            let vars = theme_css(&theme, &color);
+            let body = format!(
+                r#"    <h1>{title}</h1>
+    <p class="sub">Dernière étape : validez pour finaliser votre connexion.</p>
+    <form method="post" action="{action}">
+        {inputs}
+        <button class="btn" type="submit">{label}</button>
+    </form>"#,
+                title = escape_html(&title),
+                action = escape_html(&url),
+                inputs = inputs,
+                label = escape_html(&label),
+            );
+            info!(url = %url, "Handoff navigateur : formulaire constructeur");
+            Html(format!(
+                r#"<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+  {vars}
+  *{{box-sizing:border-box}}
+  body{{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:1rem}}
+  .card{{background:var(--card);border:1px solid var(--border);padding:2rem;border-radius:14px;box-shadow:0 8px 30px rgba(0,0,0,.15);max-width:560px;width:100%}}
+  h1{{margin:0 0 .5rem;font-size:1.5rem}}
+  p.sub{{color:var(--muted);margin:0 0 1.5rem;font-size:.95rem;line-height:1.4}}
+  button.btn{{display:block;text-align:center;padding:.85rem;border:0;border-radius:8px;background:var(--btn);color:var(--btn-text);font-size:1rem;font-weight:600;cursor:pointer;width:100%}}
+  button.btn:focus-visible{{outline:3px solid var(--btn);outline-offset:2px}}
+  footer{{margin-top:1.5rem;font-size:.8rem;color:var(--muted)}}
+</style>
+</head>
+<body>
+  <main class="card">
+{body}
+  </main>
+  <footer>Propulsé par Portail</footer>
+</body>
+</html>"#,
+                title = escape_html(&title),
+                vars = vars,
+                body = body,
+            ))
+            .into_response()
+        }
     }
 }
 

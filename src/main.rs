@@ -1,6 +1,9 @@
 use crate::db::DbPool;
 use anyhow::Result;
-use captive_portal::drivers::{unifi::UnifiDriver, CaptiveDriver};
+use captive_portal::drivers::{
+    aruba::ArubaDriver, catalyst::CatalystDriver, huawei::HuaweiDriver, meraki::MerakiDriver,
+    mist::MistDriver, omada::OmadaDriver, unifi::UnifiDriver, CaptiveDriver,
+};
 use captive_portal::{admin, config::AppConfig, db, metrics::Metrics, AppState};
 use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -120,22 +123,131 @@ async fn main() -> Result<()> {
     )
     .await;
 
-    let driver: Option<Arc<dyn CaptiveDriver>> = match (&unifi_url, &unifi_user, &unifi_pass) {
-        (Some(url), Some(user), Some(pass)) => {
-            info!(unifi_url = %url, "Driver UniFi activé");
-            Some(Arc::new(UnifiDriver::new(
-                url.clone(),
-                user.clone(),
-                pass.clone(),
-                cfg.unifi_is_os,
-                cfg.unifi_insecure_tls,
+    let driver: Option<Arc<dyn CaptiveDriver>> = match cfg.driver.as_str() {
+        "unifi" => match (&unifi_url, &unifi_user, &unifi_pass) {
+            (Some(url), Some(user), Some(pass)) => {
+                info!(unifi_url = %url, "Driver UniFi activé");
+                Some(Arc::new(UnifiDriver::new(
+                    url.clone(),
+                    user.clone(),
+                    pass.clone(),
+                    cfg.unifi_is_os,
+                    cfg.unifi_insecure_tls,
+                )))
+            }
+            _ => {
+                info!("Identifiants UniFi incomplets : démarrage en mode DRY-RUN");
+                None
+            }
+        },
+        "omada" => {
+            let (Some(url), Some(id), Some(name), Some(pass)) = (
+                cfg.omada_url.clone(),
+                cfg.omada_controller_id.clone(),
+                cfg.omada_operator_name.clone(),
+                cfg.omada_operator_password.clone(),
+            ) else {
+                anyhow::bail!(
+                    "DRIVER=omada exige OMADA_URL, OMADA_CONTROLLER_ID, OMADA_OPERATOR_NAME et OMADA_OPERATOR_PASSWORD"
+                );
+            };
+            if cfg.omada_insecure_tls {
+                warn!("OMADA_INSECURE_TLS activé : le certificat TLS du contrôleur n'est pas validé. À réserver aux environnements de test.");
+            }
+            info!(omada_url = %url, "Driver TP-Link Omada activé");
+            Some(Arc::new(OmadaDriver::new(
+                url,
+                id,
+                name,
+                pass,
+                cfg.omada_insecure_tls,
             )))
         }
-        _ => {
-            info!("Identifiants UniFi incomplets : démarrage en mode DRY-RUN");
+        "meraki" => {
+            let (Some(api_key), Some(network_id)) =
+                (cfg.meraki_api_key.clone(), cfg.meraki_network_id.clone())
+            else {
+                anyhow::bail!("DRIVER=meraki exige MERAKI_API_KEY et MERAKI_NETWORK_ID");
+            };
+            let ssid_number = cfg.meraki_ssid_number.ok_or_else(|| {
+                anyhow::anyhow!("DRIVER=meraki exige MERAKI_SSID_NUMBER (0 à 14)")
+            })?;
+            if ssid_number > 14 {
+                anyhow::bail!("MERAKI_SSID_NUMBER doit être compris entre 0 et 14");
+            }
+            let base_url = cfg
+                .meraki_base_url
+                .clone()
+                .unwrap_or_else(|| "https://api.meraki.com/api/v1".into());
+            info!(network = %network_id, ssid = ssid_number, "Driver Cisco Meraki activé");
+            Some(Arc::new(MerakiDriver::new(
+                base_url,
+                api_key,
+                network_id,
+                ssid_number,
+            )))
+        }
+        "mist" => {
+            let (Some(api_secret), Some(wlan_id)) =
+                (cfg.mist_api_secret.clone(), cfg.mist_wlan_id.clone())
+            else {
+                anyhow::bail!("DRIVER=mist exige MIST_API_SECRET et MIST_WLAN_ID");
+            };
+            let portal_url = cfg
+                .mist_portal_url
+                .clone()
+                .unwrap_or_else(|| "https://portal.mist.com".into());
+            info!(wlan = %wlan_id, "Driver HPE Juniper Mist activé");
+            Some(Arc::new(MistDriver::new(portal_url, api_secret, wlan_id)))
+        }
+        "aruba" => {
+            if cfg.radius_secret.is_none() {
+                anyhow::bail!("DRIVER=aruba exige RADIUS_SECRET (les AP valident la MAC via notre serveur RADIUS intégré)");
+            }
+            info!("Driver HPE Aruba activé (portail externe + RADIUS intégré)");
+            Some(Arc::new(ArubaDriver::new(cfg.aruba_auth_url.clone())))
+        }
+        "catalyst" => {
+            if cfg.radius_secret.is_none() {
+                anyhow::bail!("DRIVER=catalyst exige RADIUS_SECRET (le WLC valide la MAC via notre serveur RADIUS intégré)");
+            }
+            info!("Driver Cisco Catalyst 9800 activé (EWA + RADIUS intégré)");
+            Some(Arc::new(CatalystDriver::new()))
+        }
+        "huawei" => {
+            let (Some(ac), Some(secret)) =
+                (cfg.huawei_ac_endpoint.clone(), cfg.huawei_secret.clone())
+            else {
+                anyhow::bail!("DRIVER=huawei exige HUAWEI_AC_ENDPOINT (ip:port) et HUAWEI_SECRET");
+            };
+            if cfg.radius_secret.is_none() {
+                anyhow::bail!("DRIVER=huawei exige RADIUS_SECRET (l'AC valide la MAC via notre serveur RADIUS intégré)");
+            }
+            info!(ac = %ac, "Driver Huawei activé (Portal V2 + RADIUS intégré)");
+            Some(Arc::new(HuaweiDriver::new(ac, secret)))
+        }
+        "none" => {
+            info!("DRIVER=none : démarrage en mode DRY-RUN");
             None
         }
+        other => {
+            anyhow::bail!(
+                "DRIVER invalide : '{other}' (attendu : unifi, omada, meraki, mist, aruba, catalyst, huawei ou none)"
+            )
+        }
     };
+
+    if let Some(secret) = &cfg.radius_secret {
+        let listen = cfg.radius_listen.clone();
+        let pool_radius = pool.clone();
+        let secret = secret.clone();
+        info!(%listen, "Serveur RADIUS intégré au démarrage");
+        tokio::spawn(async move {
+            if let Err(e) = captive_portal::radius::run(listen, secret, pool_radius).await {
+                error!(error = %e, "Serveur RADIUS arrêté sur erreur");
+            }
+        });
+    }
 
     let driver_health = Arc::new(std::sync::Mutex::new(
         captive_portal::notify::DriverHealth::default(),
@@ -148,7 +260,7 @@ async fn main() -> Result<()> {
             cfg.webhook_url.clone(),
             cfg.webhook_token.clone(),
         );
-        info!("File de reprise des autorisations activée (contrôleur UniFi)");
+        info!("File de reprise des autorisations activée");
     }
 
     let syslog = captive_portal::audit::SyslogConfig::from_env();

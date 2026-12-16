@@ -24,6 +24,26 @@ pub struct AppConfig {
     pub webhook_token: Option<String>,
     pub trust_proxy_headers: bool,
     pub force_secure_cookies: bool,
+    /// Constructeur actif : unifi (défaut), omada, meraki, mist, aruba,
+    /// catalyst, huawei — ou « none » (mode DRY-RUN).
+    pub driver: String,
+    pub omada_url: Option<String>,
+    pub omada_controller_id: Option<String>,
+    pub omada_operator_name: Option<String>,
+    pub omada_operator_password: Option<String>,
+    pub omada_insecure_tls: bool,
+    pub meraki_api_key: Option<String>,
+    pub meraki_network_id: Option<String>,
+    pub meraki_ssid_number: Option<u8>,
+    pub meraki_base_url: Option<String>,
+    pub mist_api_secret: Option<String>,
+    pub mist_wlan_id: Option<String>,
+    pub mist_portal_url: Option<String>,
+    pub aruba_auth_url: Option<String>,
+    pub radius_secret: Option<String>,
+    pub radius_listen: String,
+    pub huawei_ac_endpoint: Option<String>,
+    pub huawei_secret: Option<String>,
 }
 
 impl AppConfig {
@@ -120,6 +140,122 @@ impl AppConfig {
             force_secure_cookies: env::var("FORCE_SECURE_COOKIES")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
+            driver: env::var("DRIVER")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let unifi = env::var("UNIFI_URL")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .is_some()
+                        && env::var("UNIFI_USER")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .is_some()
+                        && env::var("UNIFI_PASS")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .is_some();
+                    if unifi {
+                        "unifi".into()
+                    } else {
+                        "none".into()
+                    }
+                }),
+            omada_url: env::var("OMADA_URL").ok().filter(|s| !s.is_empty()),
+            omada_controller_id: env::var("OMADA_CONTROLLER_ID")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            omada_operator_name: env::var("OMADA_OPERATOR_NAME")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            omada_operator_password: env::var("OMADA_OPERATOR_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            omada_insecure_tls: env::var("OMADA_INSECURE_TLS")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false),
+            meraki_api_key: env::var("MERAKI_API_KEY").ok().filter(|s| !s.is_empty()),
+            meraki_network_id: env::var("MERAKI_NETWORK_ID").ok().filter(|s| !s.is_empty()),
+            meraki_ssid_number: env::var("MERAKI_SSID_NUMBER")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            meraki_base_url: env::var("MERAKI_BASE_URL").ok().filter(|s| !s.is_empty()),
+            mist_api_secret: env::var("MIST_API_SECRET").ok().filter(|s| !s.is_empty()),
+            mist_wlan_id: env::var("MIST_WLAN_ID").ok().filter(|s| !s.is_empty()),
+            mist_portal_url: env::var("MIST_PORTAL_URL").ok().filter(|s| !s.is_empty()),
+            aruba_auth_url: env::var("ARUBA_AUTH_URL").ok().filter(|s| !s.is_empty()),
+            radius_secret: env::var("RADIUS_SECRET").ok().filter(|s| !s.is_empty()),
+            radius_listen: env::var("RADIUS_LISTEN").unwrap_or_else(|_| "0.0.0.0:1812".into()),
+            huawei_ac_endpoint: env::var("HUAWEI_AC_ENDPOINT")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            huawei_secret: env::var("HUAWEI_SECRET").ok().filter(|s| !s.is_empty()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config_from(envs: &[(&str, &str)]) -> AppConfig {
+        let dir = std::env::temp_dir().join(format!(
+            "portail-cfg-test-{}",
+            env::var("RUST_TEST_THREADS").unwrap_or_else(|_| "1".into())
+        ));
+        std::fs::create_dir_all(&dir).expect("répertoire temporaire créé");
+        let key_file = dir.join("master.key");
+        std::fs::write(
+            &key_file,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .expect("clé écrite");
+        unsafe { env::set_var("MASTER_KEY_FILE", &key_file) };
+        unsafe { env::set_var("ADMIN_USER", "admin") };
+        unsafe { env::set_var("ADMIN_PASSWORD", "MotDePasseDeTestSolide1!") };
+        env::remove_var("DRIVER");
+        for (key, _) in envs {
+            unsafe { env::remove_var(key) };
+        }
+        for (key, value) in envs {
+            unsafe { env::set_var(key, value) };
+        }
+        AppConfig::from_env().expect("configuration valide")
+    }
+
+    #[test]
+    fn driver_par_defaut_unifi_si_variables_pleines() {
+        let cfg = config_from(&[
+            ("UNIFI_URL", "https://unifi.local"),
+            ("UNIFI_USER", "svc"),
+            ("UNIFI_PASS", "secret"),
+        ]);
+        assert_eq!(cfg.driver, "unifi");
+    }
+
+    #[test]
+    fn driver_par_defaut_none_sans_unifi() {
+        let cfg = config_from(&[]);
+        assert_eq!(cfg.driver, "none");
+        assert_eq!(cfg.radius_listen, "0.0.0.0:1812");
+    }
+
+    #[test]
+    fn driver_explicite_invalide_rejete() {
+        env::remove_var("DRIVER");
+        unsafe { env::set_var("DRIVER", "inconnu") };
+        unsafe {
+            env::set_var(
+                "MASTER_KEY_FILE",
+                std::env::temp_dir().join("portail-cfg-test-unknown.key"),
+            );
+        }
+        std::fs::write(
+            std::env::temp_dir().join("portail-cfg-test-unknown.key"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .expect("clé écrite");
+        assert!(AppConfig::from_env().is_err());
     }
 }

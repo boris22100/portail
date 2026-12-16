@@ -3,6 +3,26 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.5.0] - 2026-12-16
+
+### Ajouté
+- **Support multi-constructeurs** : le portail pilote désormais, en plus d'UniFi :
+  - **TP-Link Omada** (API Hotspot v2, compte opérateur Hotspot) — variables `OMADA_*` ;
+  - **Cisco Meraki** (autorisation splash par API dashboard) — variables `MERAKI_*` ;
+  - **Cisco Catalyst 9800** (WebAuth externe + serveur RADIUS intégré) ;
+  - **HPE Aruba** (portail externe « RADIUS Server » + serveur RADIUS intégré) ;
+  - **HPE Juniper Mist** (portail externe signé JWT HS256) — variables `MIST_*` ;
+  - **Huawei** (protocole Portal V2 UDP vers l'AC + serveur RADIUS intégré) — variables `HUAWEI_*`.
+  - Sélection par la variable `DRIVER` (`unifi`, `omada`, `meraki`, `mist`, `aruba`, `catalyst`, `huawei`, `none` — détection automatique d'UniFi à défaut).
+- **Serveur RADIUS intégré** (RFC 2865, PAP, UDP 1812 par défaut) : pour les constructeurs qui valident l'authentification côté NAS (Aruba, Catalyst 9800, Huawei), le portail accepte les MAC disposant d'une session active — le code d'accès ne transite jamais par le RADIUS et un voucher ne peut pas être revendiqué depuis le réseau. Variables `RADIUS_SECRET` et `RADIUS_LISTEN`.
+- **Handoff navigateur** : pour Mist (redirection signée) et Catalyst 9800 / Aruba (formulaire vers le contrôleur ou l'AP), la dernière étape de connexion s'effectue dans le navigateur du client, avec un bouton unique sans JavaScript (compatible CSP stricte).
+- **Compatibilité des redirections constructeurs** : les paramètres `client_mac`/`mac`/`id`, `ap_mac`/`apMac`/`ap`, `redirect`/`redirectUrl`/`orig_url`/`url` et les paramètres additionnels (clientIp, ssidName, radioId, switch_url…) sont reconnus et transmis aux drivers ; Mist peut poster sa redirection en formulaire sur `/guest/s/{site}/login`.
+- **File de reprise étendue** : les paramètres constructeurs sont conservés dans la file des autorisations en attente (migration `0008_pending_extras`) et rejoués à l'identique après interruption du contrôleur.
+
+### Notes de déploiement
+- Les protocoles **Huawei Portal V2**, **Mist** (JWT) et **Catalyst 9800** (EWA) sont implémentés d'après la documentation publique des constructeurs : **à valider sur matériel réel** avant mise en production.
+- `DRIVER=aruba|catalyst|huawei` exige `RADIUS_SECRET` : le serveur RADIUS intégré démarre automatiquement.
+
 ## [0.4.0] - 2026-12-16
 
 ### Ajouté
