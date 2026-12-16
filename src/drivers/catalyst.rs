@@ -49,7 +49,6 @@ impl CaptiveDriver for CatalystDriver {
         Some(Handoff::FormPost {
             url: switch_url.clone(),
             fields,
-            label: "Terminer la connexion".into(),
         })
     }
 }

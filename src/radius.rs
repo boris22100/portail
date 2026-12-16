@@ -22,6 +22,7 @@ pub async fn run(listen: String, secret: String, pool: DbPool) -> Result<()> {
     let socket = Arc::new(tokio::net::UdpSocket::bind(&listen).await?);
     info!(%listen, "Serveur RADIUS à l'écoute (authentification des NAS)");
     let mut buf = vec![0u8; 4096];
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let (n, peer) = match socket.recv_from(&mut buf).await {
             Ok(v) => v,
@@ -30,10 +31,18 @@ pub async fn run(listen: String, secret: String, pool: DbPool) -> Result<()> {
                 continue;
             }
         };
+        // Plafond de concurrence : on laisse tomber les paquets au-delà de 64
+        // réponses en cours (les NAS retransmettent).
+        if in_flight.load(std::sync::atomic::Ordering::Relaxed) >= 64 {
+            warn!("RADIUS : surcharge, paquet abandonné (retransmission NAS attendue)");
+            continue;
+        }
         let pool = pool.clone();
         let secret = secret.clone();
         let socket = Arc::clone(&socket);
+        let in_flight = Arc::clone(&in_flight);
         let pkt = buf[..n].to_vec();
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
             match handle_packet(&pkt, &secret, &pool).await {
                 Ok(Some(resp)) => {
@@ -43,7 +52,8 @@ pub async fn run(listen: String, secret: String, pool: DbPool) -> Result<()> {
                 }
                 Ok(None) => {}
                 Err(e) => warn!(error = %e, "RADIUS : paquet ignoré"),
-            }
+            };
+            in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         });
     }
 }
@@ -62,16 +72,13 @@ pub async fn handle_packet(pkt: &[u8], secret: &str, pool: &DbPool) -> Result<Op
     if len > pkt.len() {
         return Err(anyhow!("longueur RADIUS incohérente"));
     }
+    // Authenticateur de requête : aléatoire côté NAS (RFC 2865 §3) — il n'est
+    // pas vérifiable par le serveur. L'authentification du NAS passe par le
+    // secret partagé, prouvé par l'authenticateur de RÉPONSE
+    // (MD5(Code|ID|Longueur|ReqAuth|Attributs|Secret)), que seul un pair
+    // détenant le secret peut valider côté client NAS.
     let req_auth = &pkt[4..20];
     let attrs = &pkt[20..len];
-
-    // Vérification de l'authenticateur de requête (RFC 2865 §3).
-    let mut expect = Md5::new();
-    expect.update(&pkt[..len]);
-    expect.update(secret.as_bytes());
-    if hex::encode(expect.finalize()) != hex::encode(req_auth) {
-        return Err(anyhow!("authenticateur RADIUS invalide (secret erroné ?)"));
-    }
 
     let list = parse_attrs(attrs);
     let user_name = get_str(&list, ATTR_USER_NAME).unwrap_or_default();
@@ -117,7 +124,7 @@ pub fn build_response(
     pkt.extend_from_slice(req_auth);
     for (t, v) in attrs {
         pkt.push(*t);
-        pkt.push(v.len() as u8);
+        pkt.push(v.len() as u8 + 2);
         pkt.extend_from_slice(v);
     }
     // Response Authenticator = MD5(Code|ID|Length|RequestAuth|Attrs|Secret)
@@ -220,4 +227,130 @@ async fn session_remaining(pool: &DbPool, mac: &str) -> Option<i64> {
 
 pub fn peer_log(peer: SocketAddr) -> String {
     peer.ip().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access_request(user: &str, calling: &str) -> Vec<u8> {
+        let auth: [u8; 16] = rand_auth();
+        let mut attrs = Vec::new();
+        attrs.push(ATTR_USER_NAME);
+        attrs.push(user.len() as u8 + 2);
+        attrs.extend_from_slice(user.as_bytes());
+        attrs.push(ATTR_CALLING_STATION_ID);
+        attrs.push(calling.len() as u8 + 2);
+        attrs.extend_from_slice(calling.as_bytes());
+        let mut pkt = Vec::new();
+        pkt.push(CODE_ACCESS_REQUEST);
+        pkt.push(7);
+        pkt.extend_from_slice(&((20 + attrs.len()) as u16).to_be_bytes());
+        pkt.extend_from_slice(&auth);
+        pkt.extend_from_slice(&attrs);
+        pkt
+    }
+
+    fn rand_auth() -> [u8; 16] {
+        let mut a = [0u8; 16];
+        for (i, b) in a.iter_mut().enumerate() {
+            *b = ((i as u16) * 17 + 3) as u8;
+        }
+        a
+    }
+
+    async fn pool_with_session(mac: &str, expires_in: i64) -> crate::db::DbPool {
+        let path = std::env::temp_dir().join(format!(
+            "portail-radius-test-{}-{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let pool = crate::db::init_db(path.to_str().unwrap()).await.unwrap();
+        let now = crate::db::now_ts();
+        sqlx::query(
+            crate::db::q("INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
+             VALUES (?, ?, 'ap1', 'aruba', 'voucher', ?, ?, 'v1', 'default')"),
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(mac)
+        .bind(now)
+        .bind(now + expires_in)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn accept_avec_session_active_et_authenticateur_de_reponse() {
+        let pool = pool_with_session("aa:bb:cc:dd:ee:ff", 3600).await;
+        let pkt = access_request("aa-bb-cc-dd-ee-ff", "AA-BB-CC-DD-EE-FF");
+        let resp = handle_packet(&pkt, "secret-test", &pool)
+            .await
+            .unwrap()
+            .expect("réponse attendue");
+        assert_eq!(resp[0], CODE_ACCESS_ACCEPT);
+        let len = u16::from_be_bytes([resp[2], resp[3]]) as usize;
+        let mut h = Md5::new();
+        let mut verif = resp.clone();
+        verif[4..20].copy_from_slice(&pkt[4..20]);
+        h.update(&verif[..len]);
+        h.update(b"secret-test");
+        assert_eq!(&resp[4..20], &h.finalize()[..], "authenticateur de réponse");
+        let mut timeout: Option<u32> = None;
+        let mut i = 20;
+        while i + 2 <= len {
+            let (t, l) = (resp[i], resp[i + 1] as usize);
+            assert!(l >= 2 && i + l <= len, "TLV incohérent (type {t}, len {l})");
+            if t == ATTR_SESSION_TIMEOUT {
+                timeout = Some(u32::from_be_bytes([
+                    resp[i + 2],
+                    resp[i + 3],
+                    resp[i + 4],
+                    resp[i + 5],
+                ]));
+            }
+            i += l;
+        }
+        let remaining = timeout.expect("Session-Timeout présent");
+        assert!(
+            remaining > 0 && remaining <= 3600,
+            "Session-Timeout = {remaining}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_sans_session_ou_session_expiree() {
+        let pool = pool_with_session("aa:bb:cc:dd:ee:ff", -10).await;
+        let pkt = access_request("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff");
+        let resp = handle_packet(&pkt, "secret-test", &pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp[0], CODE_ACCESS_REJECT);
+
+        let pkt = access_request("11:22:33:44:55:66", "11:22:33:44:55:66");
+        let resp = handle_packet(&pkt, "secret-test", &pool)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp[0], CODE_ACCESS_REJECT);
+    }
+
+    #[tokio::test]
+    async fn paquet_trop_court_et_code_inconnu() {
+        let pool = pool_with_session("aa:bb:cc:dd:ee:ff", 60).await;
+        assert!(handle_packet(&[0u8; 10], "s", &pool).await.is_err());
+        let mut pkt = access_request("aa:bb:cc:dd:ee:ff", "aa:bb:cc:dd:ee:ff");
+        pkt[0] = 4;
+        assert!(handle_packet(&pkt, "s", &pool).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn normalize_mac_formats_constructeurs() {
+        assert_eq!(normalize_mac("AA:BB:CC:DD:EE:FF"), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(normalize_mac("aa-bb-cc-dd-ee-ff"), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(normalize_mac("AABBCCDDEEFF"), "aa:bb:cc:dd:ee:ff");
+        assert_eq!(normalize_mac("aabb.ccdd.eeff"), "aa:bb:cc:dd:ee:ff");
+    }
 }

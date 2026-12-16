@@ -31,11 +31,11 @@ pub enum Handoff {
     /// Redirection 302 du client vers l'URL d'autorisation du constructeur.
     Redirect(String),
     /// Formulaire que le navigateur du client soumet au contrôleur/NAS
-    /// (bouton unique, sans JavaScript, compatible CSP stricte).
+    /// (bouton unique, sans JavaScript, compatible CSP stricte ; le portail
+    /// adapte `form-action` à l'hôte cible et fournit le libellé localisé).
     FormPost {
         url: String,
         fields: Vec<(String, String)>,
-        label: String,
     },
 }
 

@@ -61,7 +61,15 @@ impl CaptiveDriver for MistDriver {
     }
 
     fn handoff(&self, req: &GuestRequest, grant: &AuthGrant) -> Option<Handoff> {
-        Some(Handoff::Redirect(self.authorize_url(req, grant, "")))
+        // `forward` = URL d'origine du client (redirection constructeur),
+        // vers laquelle Mist renvoie après autorisation.
+        let forward = req
+            .extras
+            .get("redirect_url")
+            .or_else(|| req.extras.get("redirect"))
+            .cloned()
+            .unwrap_or_default();
+        Some(Handoff::Redirect(self.authorize_url(req, grant, &forward)))
     }
 }
 

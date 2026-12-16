@@ -39,7 +39,6 @@ impl CaptiveDriver for ArubaDriver {
                 ("password".into(), req.client_mac.clone()),
                 ("cmd".into(), "login".into()),
             ],
-            label: "Terminer la connexion".into(),
         })
     }
 }
@@ -64,14 +63,13 @@ mod tests {
             quota_mb: None,
         };
         match d.handoff(&req, &grant).unwrap() {
-            Handoff::FormPost { url, fields, label } => {
+            Handoff::FormPost { url, fields } => {
                 assert_eq!(
                     url,
                     "https://securelogin.arubanetworks.com/auth/index.html/u"
                 );
                 assert!(fields.contains(&("user".into(), "aa:bb:cc:dd:ee:ff".into())));
                 assert!(fields.contains(&("cmd".into(), "login".into())));
-                assert!(!label.is_empty());
             }
             _ => panic!("FormPost attendu"),
         }

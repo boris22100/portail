@@ -62,10 +62,23 @@ impl HuaweiDriver {
         build_packet(TYPE_REQ_LOGOUT, seq, 0, &attrs)
     }
 
-    fn exchange(&self, send: &[u8], expect_types: &[u8]) -> Result<(u8, PortalAttrs)> {
+    /// Échange UDP bloquant (std::net) : exécuté hors du runtime async via
+    /// `spawn_blocking` pour ne pas bloquer les workers tokio (3 essais,
+    /// timeout 3 s chacun).
+    async fn exchange(&self, send: Vec<u8>, expect_types: Vec<u8>) -> Result<(u8, PortalAttrs)> {
+        let endpoint = self.ac_endpoint.clone();
+        tokio::task::spawn_blocking(move || Self::exchange_sync(&endpoint, &send, &expect_types))
+            .await?
+    }
+
+    fn exchange_sync(
+        endpoint: &str,
+        send: &[u8],
+        expect_types: &[u8],
+    ) -> Result<(u8, PortalAttrs)> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-        socket.connect(&self.ac_endpoint)?;
+        socket.connect(endpoint)?;
         socket.send(send)?;
         let mut buf = [0u8; 1024];
         for _ in 0..3 {
@@ -84,21 +97,21 @@ impl HuaweiDriver {
         }
         Err(anyhow!(
             "Huawei Portal : pas de réponse de l'AC ({})",
-            self.ac_endpoint
+            endpoint
         ))
     }
 
     async fn portal_authorize(&self, username: &str, password: &str, ac_ip: [u8; 4]) -> Result<()> {
         let seq = next_seq();
         let req = self.challenge_packet(seq, ac_ip);
-        let (_, attrs) = self.exchange(&req, &[TYPE_ACK_CHALLENGE])?;
+        let (_, attrs) = self.exchange(req, vec![TYPE_ACK_CHALLENGE]).await?;
         let challenge = attrs
             .iter()
             .find(|(t, _)| *t == ATTR_CHALLENGE)
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
         let req = self.auth_packet(seq + 1, ac_ip, username, password, &challenge);
-        let _ = self.exchange(&req, &[TYPE_ACK_AUTH])?;
+        let _ = self.exchange(req, vec![TYPE_ACK_AUTH]).await?;
         Ok(())
     }
 }
@@ -121,7 +134,7 @@ impl CaptiveDriver for HuaweiDriver {
         let username = client_mac.replace(':', "");
         let seq = next_seq();
         let req = self.logout_packet(seq, ac_ip, &username);
-        let _ = self.exchange(&req, &[TYPE_ACK_LOGOUT])?;
+        let _ = self.exchange(req, vec![TYPE_ACK_LOGOUT]).await?;
         Ok(())
     }
 }

@@ -19,6 +19,8 @@ pub struct PortalStrings {
     pub err_rate_limited_text: &'static str,
     pub connected_title: &'static str,
     pub connected_text: &'static str,
+    pub handoff_text: &'static str,
+    pub handoff_button: &'static str,
     pub lang_switcher: &'static str,
 }
 
@@ -36,6 +38,8 @@ pub const FR: PortalStrings = PortalStrings {
     err_rate_limited_text: "Réessayez dans une minute.",
     connected_title: "Connecté !",
     connected_text: "Vous avez maintenant accès à Internet.",
+    handoff_text: "Dernière étape : validez pour finaliser votre connexion.",
+    handoff_button: "Terminer la connexion",
     lang_switcher: "Langue",
 };
 
@@ -53,6 +57,8 @@ pub const EN: PortalStrings = PortalStrings {
     err_rate_limited_text: "Please try again in a minute.",
     connected_title: "Connected!",
     connected_text: "You now have Internet access.",
+    handoff_text: "Last step: confirm to finalise your connection.",
+    handoff_button: "Finish connecting",
     lang_switcher: "Language",
 };
 
