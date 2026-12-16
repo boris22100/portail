@@ -3,7 +3,7 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
-## [Non publié]
+## [0.3.0] - 2026-12-16
 
 ### Renommé
 - Le projet s'appelle désormais **Portail** (anciennement « BoWiz Portail ») : titres de l'interface, pied de page du portail, émetteur TOTP, endpoint `/version`, documentation.
