@@ -1025,3 +1025,50 @@ async fn favicon_svg_servi() {
     let page = body_text(resp.into_body()).await;
     assert!(page.contains("<svg"));
 }
+
+#[tokio::test]
+async fn dashboard_affiche_activite_et_top_clients() {
+    let app = setup().await;
+    let cookie = login(&app, "admin", "mot-de-passe-de-test-solide").await;
+
+    let now = db::now_ts();
+    let today = now.div_euclid(86400);
+    let seeds: [(&str, i64); 4] = [
+        ("aa:bb:cc:dd:ee:01", 0),
+        ("aa:bb:cc:dd:ee:01", 0),
+        ("aa:bb:cc:dd:ee:01", 1),
+        ("aa:bb:cc:dd:ee:02", 2),
+    ];
+    for (mac, offset_days) in seeds {
+        let authorized = (today - offset_days) * 86400 + 3600;
+        sqlx::query(
+            "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
+             VALUES (?, ?, NULL, 'none', 'voucher', ?, ?, '1', '')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(mac)
+        .bind(authorized)
+        .bind(authorized + 7200)
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    }
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+
+    assert!(page.contains("Activité des connexions"));
+    assert!(page.contains("Connexions (24 h)"));
+    assert_eq!(page.matches("class=\"bar\"").count(), 7);
+
+    assert!(page.contains("Top clients"));
+    assert!(page.contains("<td>aa:bb:cc:dd:ee:01</td><td>3</td>"));
+    assert!(page.contains("<td>aa:bb:cc:dd:ee:02</td><td>1</td>"));
+    assert!(page.contains("à 01h00 (UTC)"));
+}
