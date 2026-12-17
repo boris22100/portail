@@ -3,6 +3,14 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.5.2] - 2026-12-17
+
+### Corrigé
+- **Enregistrement des réglages depuis le tableau de bord** : les deux formulaires « Personnalisation & Mot de passe invité » et « Page d'accueil connecté & Infos établissement » postaient vers le même point de terminaison `/settings`, qui exigeait tous les champs — changer le thème (ou enregistrer uniquement la personnalisation) échouait avec « Failed to deserialize form body: missing field `landing_site_url` ». Chaque formulaire poste désormais vers son propre point de terminaison (`/settings` et `/settings/landing`), chacun validant et enregistrant ses propres champs.
+
+### Modifié
+- **Interface d'administration élargie** : largeur maximale portée de 760 à 1100 px (tableaux et formulaires profitent des grands écrans), marges réduites sur petits écrans, sections plus aérées à partir de 900 px.
+
 ## [0.5.1] - 2026-12-16
 
 ### Corrigé
