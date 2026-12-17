@@ -482,6 +482,12 @@ const BASE_STYLE: &str = r#"
   .stat .lbl{color:var(--muted);margin:.2rem 0 0}
   .badge-ok{color:var(--ok)}
   .badge-err{color:var(--err-text)}
+  .chart{display:flex;align-items:flex-end;gap:.5rem;height:170px;margin-top:1rem}
+  .chart .bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:0}
+  .chart .fill{width:72%;max-width:3rem;background:var(--accent);border-radius:4px 4px 0 0;min-height:2px}
+  .chart .val{font-size:.8rem;font-weight:600;margin-bottom:.25rem}
+  .chart .day{font-size:.75rem;color:var(--muted);margin-top:.4rem;white-space:nowrap}
+  .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   label{display:block;font-weight:600;margin-top:.85rem}
   .hint{color:var(--muted);font-size:.85rem;margin:.25rem 0 0}
   input,textarea,select{width:100%;padding:.6rem;margin-top:.3rem;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:1rem}
@@ -809,6 +815,17 @@ async fn logout(
     resp
 }
 
+/// Formate un timestamp Unix en date française lisible (UTC) : « 16/12/2026 à 14h05 (UTC) ».
+fn fmt_fr_ts(ts: i64) -> String {
+    let (y, m, d) = crate::db::civil_from_days(ts.div_euclid(86_400));
+    let secs = ts.rem_euclid(86_400);
+    format!(
+        "{d:02}/{m:02}/{y:04} à {:02}h{:02} (UTC)",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
 async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let session = match require_auth(&state, &headers).await {
         Ok(s) => s,
@@ -918,6 +935,84 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     .await
     .unwrap_or(0);
 
+    let now = now_ts();
+    let today = now.div_euclid(86_400);
+    let connexions_24h: i64 = sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM sessions WHERE authorized_at >= ?",
+    ))
+    .bind(now - 86_400)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
+    let series: Vec<(i64, i64)> = sqlx::query_as(crate::db::q(
+        "SELECT (authorized_at / 86400) AS jour, COUNT(*)
+         FROM sessions WHERE authorized_at >= ?
+         GROUP BY (authorized_at / 86400) ORDER BY (authorized_at / 86400)",
+    ))
+    .bind((today - 6) * 86_400)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut chart_bars = String::new();
+    let chart_resume: String;
+    {
+        let counts: std::collections::HashMap<i64, i64> = series.into_iter().collect();
+        let journees: Vec<i64> = ((today - 6)..=today).collect();
+        let max = journees
+            .iter()
+            .filter_map(|d| counts.get(d))
+            .copied()
+            .max()
+            .unwrap_or(0);
+        let labels: Vec<String> = journees
+            .iter()
+            .map(|d| {
+                let (_, mois, jour) = crate::db::civil_from_days(*d);
+                format!("{jour:02}/{mois:02}")
+            })
+            .collect();
+        chart_resume = journees
+            .iter()
+            .zip(&labels)
+            .map(|(d, l)| format!("{l} : {}", counts.get(d).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (d, label) in journees.iter().zip(&labels) {
+            let n = counts.get(d).copied().unwrap_or(0);
+            let pct = if max > 0 && n > 0 {
+                (n * 100 / max).max(2)
+            } else {
+                0
+            };
+            chart_bars.push_str(&format!(
+                r#"<div class="bar"><span class="val">{n}</span><div class="fill" style="height:{pct}%" aria-hidden="true"></div><span class="day">{label}</span></div>"#,
+            ));
+        }
+    }
+
+    let top_rows: Vec<(String, i64, i64)> = sqlx::query_as(crate::db::q(
+        "SELECT client_mac, COUNT(*) AS connexions, MAX(authorized_at)
+         FROM sessions GROUP BY client_mac
+         ORDER BY connexions DESC, MAX(authorized_at) DESC LIMIT 10",
+    ))
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut top_html = String::new();
+    for (mac, connexions, last) in &top_rows {
+        top_html.push_str(&format!(
+            r#"<tr><td>{mac}</td><td>{connexions}</td><td>{last_fr}</td></tr>"#,
+            mac = escape_html(mac),
+            last_fr = fmt_fr_ts(*last),
+        ));
+    }
+    if top_html.is_empty() {
+        top_html = "<tr><td colspan=\"3\">Aucune connexion enregistrée.</td></tr>".into();
+    }
+
     let (driver_num, driver_lbl, driver_class) = match (&state.driver, driver_degraded) {
         (None, _) => (
             "—".to_string(),
@@ -990,6 +1085,29 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <p class="num {driver_class}">{driver_num}</p>
         <p class="lbl">{driver_lbl}</p>
       </div>
+      <div class="stat">
+        <p class="num">{connexions_24h}</p>
+        <p class="lbl">Connexions (24 h)</p>
+      </div>
+    </section>
+
+    <section aria-labelledby="act-titre">
+      <h2 id="act-titre">Activité des connexions</h2>
+      <p class="hint">Nombre de connexions par jour (heures UTC), 7 derniers jours.</p>
+      <p class="sr-only">Détail des connexions par jour : {chart_resume}.</p>
+      <div class="chart">
+        {chart_bars}
+      </div>
+    </section>
+
+    <section aria-labelledby="top-titre">
+      <h2 id="top-titre">Top clients</h2>
+      <p class="hint">Appareils ayant cumulé le plus de connexions, toutes sessions confondues.</p>
+      <table>
+        <caption>10 appareils les plus connectés</caption>
+        <thead><tr><th scope="col">Appareil (adresse MAC)</th><th scope="col">Connexions</th><th scope="col">Dernière connexion</th></tr></thead>
+        <tbody>{top_rows}</tbody>
+      </table>
     </section>
 
     <section>
@@ -1082,6 +1200,9 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         driver_lbl = driver_lbl,
         driver_class = driver_class,
         vouchers_actifs = vouchers_actifs,
+        connexions_24h = connexions_24h,
+        chart_bars = chart_bars,
+        top_rows = top_html,
         chk_landing = if landing_enabled { "checked" } else { "" },
         landing_url = landing_url,
         landing_label = landing_label,
@@ -1090,6 +1211,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         info_intro = info_intro,
         info_links = info_links,
         info_images = info_images,
+        chart_resume = chart_resume,
     );
     Html(html).into_response()
 }

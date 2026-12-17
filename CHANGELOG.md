@@ -3,6 +3,15 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.7.1] - 2026-12-17
+
+### Ajouté
+- **Tableau de bord enrichi (façon AdGuard Home)** :
+  - nouvelle carte **« Connexions (24 h) »** aux côtés des statistiques existantes ;
+  - **graphique « Activité des connexions »** : nombre de connexions par jour sur les 7 derniers jours, en barres CSS pures (sans JavaScript, compatible avec la CSP stricte), heures UTC ;
+  - **tableau « Top clients »** : les 10 appareils ayant cumulé le plus de connexions, avec la date de leur dernière connexion (format français, UTC).
+- Les données proviennent directement de la table `sessions` (aucune nouvelle donnée collectée, compatible SQLite et PostgreSQL) ; un résumé textuel du graphique est fourni aux lecteurs d'écran.
+
 ## [0.7.0] - 2026-12-17
 
 ### Ajouté
