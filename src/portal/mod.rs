@@ -49,6 +49,8 @@ pub struct AuthForm {
     pub redirect_url: Option<String>,
     pub code: String,
     pub consent: Option<String>,
+    pub newsletter_email: Option<String>,
+    pub newsletter_consent: Option<String>,
     /// Paramètres constructeurs additionnels (champs cachés du formulaire),
     /// transférés tels quels au driver.
     #[serde(flatten)]
@@ -122,6 +124,24 @@ pub fn is_valid_mac(mac: &str) -> bool {
         .filter(|c| c.is_ascii_hexdigit())
         .collect::<String>();
     hexonly.len() == 12 && hexonly.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Validation pragmatique d'une adresse e-mail collectée pour la newsletter :
+/// un seul « @ », parties locale et domaine non vides, domaine avec point,
+/// pas d'espace, 254 caractères maximum (RFC 5321).
+pub fn is_valid_email(email: &str) -> bool {
+    if email.is_empty() || email.len() > 254 || email.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains("..")
 }
 
 pub fn redirect_host(url: &str) -> Option<String> {
@@ -487,6 +507,31 @@ async fn render_page(
             .await
             .unwrap_or_default(),
     );
+    let newsletter_enabled = get_setting(&state.pool, "newsletter_enabled")
+        .await
+        .as_deref()
+        == Some("true");
+    let newsletter_html = if newsletter_enabled {
+        let label = escape_html(
+            &get_setting(&state.pool, "newsletter_label")
+                .await
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| strings.newsletter_consent_label.to_string()),
+        );
+        format!(
+            r#"      <label class="field-label" for="newsletter_email">{email_label}</label>
+      <input id="newsletter_email" type="email" name="newsletter_email" autocomplete="email" maxlength="254">
+      <label class="rgpd" for="newsletter_consent">
+        <input id="newsletter_consent" type="checkbox" name="newsletter_consent" value="on">
+        <span>{label}</span>
+      </label>
+"#,
+            email_label = strings.newsletter_email_label,
+            label = label,
+        )
+    } else {
+        String::new()
+    };
     let vars = theme_css(&theme, &color);
 
     let err_html = error_msg
@@ -553,6 +598,7 @@ async fn render_page(
         <input id="consent" type="checkbox" name="consent" value="on" required>
         <span>{rgpd}</span>
       </label>
+{newsletter_html}
       <button type="submit">{submit}</button>
     </form>
     {switcher}
@@ -570,6 +616,7 @@ async fn render_page(
         submit = strings.submit,
         footer = strings.footer,
         switcher = switcher,
+        newsletter_html = newsletter_html,
     );
     Html(html)
 }
@@ -791,7 +838,13 @@ async fn authorize_guest(
         .filter(|(k, _)| {
             !matches!(
                 k.as_str(),
-                "code" | "consent" | "client_mac" | "ap_mac" | "redirect_url"
+                "code"
+                    | "consent"
+                    | "client_mac"
+                    | "ap_mac"
+                    | "redirect_url"
+                    | "newsletter_email"
+                    | "newsletter_consent"
             )
         })
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -997,6 +1050,56 @@ async fn authorize_guest(
 
     state.metrics.portal_auth_ok();
     info!(mac = %client_mac, method = auth_method, duration = grant.duration_minutes, "Client autorisé");
+
+    if form.newsletter_consent.as_deref() == Some("on") {
+        if let Some(email) = form.newsletter_email.as_deref().map(str::trim) {
+            if is_valid_email(email) {
+                let email = email.to_lowercase();
+                match crate::crypto::encrypt_secret(&email, &state.config.master_key) {
+                    Ok(encrypted) => {
+                        let rows: Vec<(i64, String)> = sqlx::query_as(crate::db::q(
+                            "SELECT id, email_encrypted FROM newsletter",
+                        ))
+                        .fetch_all(&state.pool)
+                        .await
+                        .unwrap_or_default();
+                        let existing = rows
+                            .into_iter()
+                            .find(|(_, enc)| {
+                                crate::crypto::decrypt_secret(enc, &state.config.master_key)
+                                    .map(|dec| dec == email)
+                                    .unwrap_or(false)
+                            })
+                            .map(|(id, _)| id);
+                        let res = if let Some(id) = existing {
+                            sqlx::query(crate::db::q(
+                                "UPDATE newsletter SET consented_at = ?, consent_version = 'v1', site = ? WHERE id = ?",
+                            ))
+                            .bind(now)
+                            .bind(&site)
+                            .bind(id)
+                            .execute(&state.pool)
+                            .await
+                        } else {
+                            sqlx::query(crate::db::q(
+                                "INSERT INTO newsletter (email_encrypted, consent_version, consented_at, site)
+                                 VALUES (?, 'v1', ?, ?)",
+                            ))
+                            .bind(&encrypted)
+                            .bind(now)
+                            .bind(&site)
+                            .execute(&state.pool)
+                            .await
+                        };
+                        if let Err(e) = res {
+                            error!(error = %e, "Échec de l'enregistrement du consentement newsletter");
+                        }
+                    }
+                    Err(e) => error!(error = %e, "Échec du chiffrement de l'e-mail newsletter"),
+                }
+            }
+        }
+    }
 
     if let Some(driver) = &state.driver {
         if let Some(handoff) = driver.handoff(&req, &grant) {

@@ -22,6 +22,8 @@ pub struct PortalStrings {
     pub handoff_text: &'static str,
     pub handoff_button: &'static str,
     pub lang_switcher: &'static str,
+    pub newsletter_email_label: &'static str,
+    pub newsletter_consent_label: &'static str,
 }
 
 pub const FR: PortalStrings = PortalStrings {
@@ -41,6 +43,8 @@ pub const FR: PortalStrings = PortalStrings {
     handoff_text: "Dernière étape : validez pour finaliser votre connexion.",
     handoff_button: "Terminer la connexion",
     lang_switcher: "Langue",
+    newsletter_email_label: "E-mail (facultatif)",
+    newsletter_consent_label: "Je souhaite recevoir les actualités de l'établissement par e-mail",
 };
 
 pub const EN: PortalStrings = PortalStrings {
@@ -60,6 +64,8 @@ pub const EN: PortalStrings = PortalStrings {
     handoff_text: "Last step: confirm to finalise your connection.",
     handoff_button: "Finish connecting",
     lang_switcher: "Language",
+    newsletter_email_label: "Email (optional)",
+    newsletter_consent_label: "I would like to receive news from the establishment by email",
 };
 
 pub fn catalog(code: &str) -> &'static PortalStrings {

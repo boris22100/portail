@@ -11,6 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use axum::{
+    body::Body,
     extract::{ConnectInfo, Form, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
@@ -286,6 +287,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/settings/landing", post(save_landing_settings))
         .route("/settings/apparence", post(save_appearance))
         .route("/constructeur", get(driver_page).post(save_driver))
+        .route("/newsletter", get(newsletter_page))
+        .route("/newsletter/reglages", post(save_newsletter_settings))
+        .route("/newsletter/export.csv", get(newsletter_export))
+        .route("/newsletter/delete", post(delete_newsletter_entry))
         .route("/vouchers", get(vouchers_page))
         .route("/vouchers", post(create_voucher))
         .route("/vouchers/delete", get(confirm_delete_voucher).post(delete_voucher))
@@ -535,6 +540,7 @@ fn nav_html(role: &str, active: Option<&str>, csrf: &str) -> String {
         ("Vouchers", "/vouchers", "vouchers"),
         ("Sessions", "/sessions", "sessions"),
         ("Constructeur", "/constructeur", "constructeur"),
+        ("Newsletter", "/newsletter", "newsletter"),
         ("RGPD", "/privacy", "privacy"),
         ("Audit", "/audit", "audit"),
         (users_label, "/users", "users"),
@@ -3873,4 +3879,336 @@ mod tests {
         assert_eq!(csv_escape("@x"), "\"'@x\"");
         assert_eq!(csv_escape("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd:ee:ff");
     }
+}
+
+/// Formate un timestamp Unix en date ISO 8601 UTC (export CSV newsletter).
+fn fmt_iso_ts(ts: i64) -> String {
+    let (y, m, d) = crate::db::civil_from_days(ts.div_euclid(86_400));
+    let secs = ts.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+#[derive(Deserialize)]
+struct NewsletterDeleteForm {
+    _csrf: String,
+    id: i64,
+}
+
+#[derive(Deserialize)]
+struct NewsletterSettingsForm {
+    _csrf: String,
+    newsletter_enabled: Option<String>,
+    newsletter_label: Option<String>,
+    newsletter_retention_days: Option<String>,
+}
+
+async fn newsletter_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<PageQuery>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent consulter la newsletter.",
+        );
+    }
+
+    let enabled = crate::db::get_setting(&state.pool, "newsletter_enabled")
+        .await
+        .as_deref()
+        == Some("true");
+    let label = escape_html(
+        &crate::db::get_setting(&state.pool, "newsletter_label")
+            .await
+            .unwrap_or_default(),
+    );
+    let retention = crate::db::get_setting(&state.pool, "newsletter_retention_days")
+        .await
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(365);
+
+    let total: i64 = sqlx::query_scalar(crate::db::q("SELECT COUNT(*) FROM newsletter"))
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(0);
+
+    let page = q.page.unwrap_or(1).max(1);
+    let rows: Vec<(i64, String, i64, String)> = sqlx::query_as(crate::db::q(
+        "SELECT id, email_encrypted, consented_at, site
+         FROM newsletter ORDER BY consented_at DESC, id DESC LIMIT ? OFFSET ?",
+    ))
+    .bind(PAGE_SIZE)
+    .bind(page_offset(page))
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut rows_html = String::new();
+    for (id, encrypted, consented_at, site) in &rows {
+        let email = match crate::crypto::decrypt_secret(encrypted, &state.config.master_key) {
+            Ok(e) => escape_html(&e),
+            Err(_) => "(e-mail illisible)".to_string(),
+        };
+        rows_html.push_str(&format!(
+            r#"<tr><td>{email}</td><td>{date}</td><td>{site}</td><td><form method="post" action="/newsletter/delete"><input type="hidden" name="_csrf" value="{csrf}"><input type="hidden" name="id" value="{id}"><button type="submit">Supprimer</button></form></td></tr>"#,
+            date = fmt_fr_ts(*consented_at),
+            site = escape_html(site),
+            csrf = session.csrf,
+            id = id,
+        ));
+    }
+    if rows_html.is_empty() {
+        rows_html = "<tr><td colspan=\"4\">Aucun e-mail collecté.</td></tr>".into();
+    }
+    let has_more = page_offset(page) + PAGE_SIZE < total;
+
+    let theme_class = admin_theme_class(&state.pool).await;
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr" class="{theme_class}">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>Newsletter - Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
+    <h1>Newsletter consentie</h1>
+    <section aria-labelledby="nl-reglages">
+      <h2 id="nl-reglages">Réglages</h2>
+      <form method="post" action="/newsletter/reglages">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label class="chk"><input type="checkbox" name="newsletter_enabled" value="true" {chk_enabled}> Proposer l'inscription à la newsletter sur le portail invité (case à cocher facultative)</label>
+        <label for="nl_label">Libellé de la case de consentement (laisser vide pour le texte par défaut, 300 caractères max)</label>
+        <input id="nl_label" type="text" name="newsletter_label" value="{label}" maxlength="300">
+        <label for="nl_retention">Durée de conservation des e-mails (jours, 1 à 3650)</label>
+        <input id="nl_retention" type="number" name="newsletter_retention_days" value="{retention}" min="1" max="3650" required>
+        <button type="submit">Enregistrer</button>
+      </form>
+      <p class="hint">Les e-mails sont chiffrés au repos (AES-256-GCM), ne sont liés ni à la MAC ni à la session, et sont purgés automatiquement au terme de la durée de conservation.</p>
+    </section>
+
+    <section aria-labelledby="nl-inscrits">
+      <h2 id="nl-inscrits">Inscrits</h2>
+      <p class="hint">{total} e-mail(s) recueilli(s) avec consentement explicite.</p>
+      <p><a href="/newsletter/export.csv">Exporter la liste complète en CSV</a> (l'export est journalisé dans l'audit, sans e-mail en clair).</p>
+      <table>
+        <caption>Page {page} — {total} inscrit(s) au total</caption>
+        <thead><tr><th scope="col">E-mail</th><th scope="col">Consentement</th><th scope="col">Site</th><th scope="col">Action</th></tr></thead>
+        <tbody>{rows_html}</tbody>
+      </table>
+      {pager}
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(&session.role, Some("newsletter"), &session.csrf),
+        session_csrf = session.csrf,
+        chk_enabled = if enabled { "checked" } else { "" },
+        label = label,
+        retention = retention,
+        total = total,
+        rows_html = rows_html,
+        page = page,
+        pager = pager_html("/newsletter", page, has_more),
+    );
+    Html(html).into_response()
+}
+
+async fn save_newsletter_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<NewsletterSettingsForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent modifier la newsletter.",
+        );
+    }
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+
+    let label = form.newsletter_label.unwrap_or_default();
+    if label.trim().chars().count() > 300 {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Libellé trop long",
+            "Le libellé de la case de consentement ne doit pas dépasser 300 caractères.",
+        );
+    }
+    let retention: i64 = match form
+        .newsletter_retention_days
+        .as_deref()
+        .unwrap_or("365")
+        .parse()
+    {
+        Ok(v) if (1..=3650).contains(&v) => v,
+        _ => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Durée invalide",
+                "La durée de conservation doit être comprise entre 1 et 3650 jours.",
+            );
+        }
+    };
+
+    let _ = crate::db::set_setting(
+        &state.pool,
+        "newsletter_enabled",
+        if form.newsletter_enabled.as_deref() == Some("true") {
+            "true"
+        } else {
+            "false"
+        },
+    )
+    .await;
+    let _ = crate::db::set_setting(&state.pool, "newsletter_label", label.trim()).await;
+    let _ = crate::db::set_setting(
+        &state.pool,
+        "newsletter_retention_days",
+        &retention.to_string(),
+    )
+    .await;
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "newsletter_settings",
+        "",
+    )
+    .await;
+    let mut resp = Redirect::to("/newsletter").into_response();
+    resp.headers_mut().insert(
+        header::LOCATION,
+        header::HeaderValue::from_static("/newsletter"),
+    );
+    resp
+}
+
+async fn newsletter_export(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent exporter la newsletter.",
+        );
+    }
+
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(crate::db::q(
+        "SELECT email_encrypted, consented_at, site FROM newsletter ORDER BY consented_at, id",
+    ))
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut csv = String::from("email,date_consentement,site\n");
+    for (encrypted, consented_at, site) in &rows {
+        let email =
+            crate::crypto::decrypt_secret(encrypted, &state.config.master_key).unwrap_or_default();
+        csv.push_str(&format!(
+            "{},{},{}\n",
+            csv_escape(&email),
+            fmt_iso_ts(*consented_at),
+            csv_escape(site)
+        ));
+    }
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "newsletter_export",
+        &format!("{} adresse(s)", rows.len()),
+    )
+    .await;
+
+    let now = now_ts();
+    let (y, m, d) = crate::db::civil_from_days(now.div_euclid(86_400));
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/csv; charset=utf-8"),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            header::HeaderValue::from_str(&format!(
+                "attachment; filename=\"newsletter-{y:04}{m:02}{d:02}.csv\""
+            ))
+            .unwrap_or_else(|_| header::HeaderValue::from_static("attachment")),
+        )
+        .body(Body::from(csv))
+        .unwrap_or_else(|_| Html(String::new()).into_response());
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+async fn delete_newsletter_entry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<NewsletterDeleteForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent supprimer un inscrit.",
+        );
+    }
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    let res = sqlx::query(crate::db::q("DELETE FROM newsletter WHERE id = ?"))
+        .bind(form.id)
+        .execute(&state.pool)
+        .await
+        .map(|r| r.rows_affected())
+        .unwrap_or(0);
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "newsletter_delete",
+        &format!("{} ligne(s)", res),
+    )
+    .await;
+    Redirect::to("/newsletter").into_response()
 }
