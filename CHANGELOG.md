@@ -3,6 +3,21 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.6.0] - 2026-12-17
+
+### Modifié
+- **Interface d'administration repensée** (inspirée des tableaux de bord type AdGuard Home) :
+  - navigation principale en **barre latérale** sur grand écran (≥ 1000 px) et en **barre supérieure défilable** sur mobile, avec marque « Portail Wi-Fi » et bouton **Déconnexion** directement dans la navigation (l'ancienne section « Session » du tableau de bord disparaît) ;
+  - **cartes de statistiques en grille** sur le tableau de bord : sessions invités actives, vouchers actifs, état du contrôleur (OK / DRY-RUN / autorisations en attente) ;
+  - tableaux avec en-têtes différenciés, cartes et sections unifiées, thème sombre par défaut et thème clair automatique conservés.
+
+### Accessibilité (WCAG 2.1 AA)
+- Lien d'évitement « Aller au contenu principal » en tête de chaque page.
+- `aria-current="page"` sur l'entrée de navigation de la page courante.
+- Contour de focus visible renforcé (`:focus-visible`) sur tous les éléments interactifs.
+- Repère `nav` nommé (`aria-label="Navigation principale"`), indicateur d'état du contrôleur non porté par la seule couleur.
+- Contrastes vérifiés ≥ 4.5:1 (texte) dans les deux thèmes, y compris liens, boutons, entrée de navigation active et libellés secondaires.
+
 ## [0.5.2] - 2026-12-17
 
 ### Corrigé

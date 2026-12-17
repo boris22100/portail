@@ -409,8 +409,9 @@ fn confirm_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>{title}</h1>
     <section>
       <div class="err" role="alert">{warning}</div>
@@ -424,7 +425,7 @@ fn confirm_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html("admin"),
+        nav = nav_html("admin", None, csrf),
     );
     Html(html).into_response()
 }
@@ -452,37 +453,89 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AdminSes
 }
 
 const BASE_STYLE: &str = r#"
-  :root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input:#090d16;--accent:#047857;--err-bg:#450a0a;--err-text:#fecaca}
-  @media (prefers-color-scheme: light){:root{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#e5e7eb;--input:#ffffff;--accent:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b}}
+  :root{--bg:#0b0f1a;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#243044;--input:#0b0f1a;--th:#0d1322;--accent:#065f46;--link:#34d399;--err-bg:#450a0a;--err-text:#fecaca;--sidebar:#0d1322;--ok:#34d399}
+  @media (prefers-color-scheme: light){:root{--bg:#f1f5f9;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#d4dce6;--input:#ffffff;--th:#f1f5f9;--accent:#1d4ed8;--link:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b;--sidebar:#ffffff;--ok:#047857}}
   *{box-sizing:border-box}
-  body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:1100px;margin:2rem auto;padding:0 1.25rem}
-  @media (max-width:640px){body{margin:1rem auto;padding:0 .75rem}}
-  section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem;margin-bottom:1.5rem}
-  @media (min-width:900px){section{padding:2rem}}
+  body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;line-height:1.5}
+  .skip{position:absolute;left:-10000px;background:var(--accent);color:#fff;padding:.6rem 1rem;border-radius:0 0 8px 0;z-index:30;font-weight:600}
+  .skip:focus{left:0}
+  nav.sidenav{background:var(--sidebar);border-bottom:1px solid var(--border);padding:.6rem 1rem}
+  .brand{font-weight:700;font-size:1.05rem;margin:0 0 .6rem;display:flex;gap:.55rem;align-items:center}
+  .brand .dot{width:.65rem;height:.65rem;border-radius:50%;background:var(--link);flex-shrink:0}
+  nav.sidenav ul{list-style:none;margin:0;padding:0;display:flex;gap:.25rem;overflow-x:auto}
+  nav.sidenav a{color:var(--link);text-decoration:none;font-weight:600;padding:.45rem .75rem;border-radius:8px;white-space:nowrap;display:block}
+  nav.sidenav a:hover{background:var(--th)}
+  nav.sidenav a[aria-current="page"]{background:var(--accent);color:#fff}
+  .side-actions{margin-top:.6rem}
+  nav.sidenav form{display:inline;margin:0}
+  .link-btn{background:none;border:0;color:var(--link);font:inherit;font-weight:600;padding:.45rem .75rem;border-radius:8px;cursor:pointer;display:block}
+  .link-btn:hover{background:var(--th)}
+  main{max-width:1100px;margin:0 auto;padding:1.25rem}
+  section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem;margin-bottom:1.25rem}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:1rem;background:none;border:0;border-radius:0;padding:0;margin-bottom:1.25rem}
+  .stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.1rem 1.25rem;margin:0}
+  .stat .num{font-size:2.1rem;font-weight:800;line-height:1.2;margin:0}
+  .stat .lbl{color:var(--muted);margin:.2rem 0 0}
+  .badge-ok{color:var(--ok)}
+  .badge-err{color:var(--err-text)}
   label{display:block;font-weight:600;margin-top:.85rem}
   input,textarea,select{width:100%;padding:.6rem;margin-top:.3rem;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:1rem}
   input[type=color]{height:2.75rem;padding:.2rem}
-  button{margin-top:1.1rem;padding:.7rem 1.3rem;background:var(--accent);color:#fff;border:0;border-radius:6px;font-weight:600;cursor:pointer}
+  button{padding:.65rem 1.3rem;background:var(--accent);color:#fff;border:0;border-radius:8px;font-weight:600;cursor:pointer}
   fieldset{border:1px solid var(--border);border-radius:8px;margin:1rem 0;padding:.75rem 1rem}
   legend{font-weight:600;padding:0 .4rem}
   label.chk{display:flex;gap:.6rem;align-items:flex-start;font-weight:400;margin-top:.85rem;cursor:pointer;line-height:1.4}
   label.chk input{width:1.1rem;height:1.1rem;margin-top:.15rem;flex-shrink:0}
   code{background:var(--input);border:1px solid var(--border);border-radius:4px;padding:.05rem .3rem;font-size:.85rem}
   table{width:100%;border-collapse:collapse;margin-top:1rem;font-size:.9rem}
-  th,td{border:1px solid var(--border);padding:.5rem;text-align:left}
-  nav{margin-bottom:1.5rem}
-  nav a{color:var(--accent);margin-right:1rem;text-decoration:none;font-weight:600}
+  th,td{border:1px solid var(--border);padding:.55rem .6rem;text-align:left}
+  th{background:var(--th)}
+  nav.sidenav a:focus-visible,main a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,.link-btn:focus-visible{outline:2px solid var(--link);outline-offset:2px}
   .err{background:var(--err-bg);color:var(--err-text);padding:.75rem;border-radius:8px;margin-bottom:1rem;font-size:.9rem}
+  @media (min-width:1000px){
+    nav.sidenav{position:fixed;top:0;left:0;bottom:0;width:235px;border-right:1px solid var(--border);border-bottom:0;padding:1.25rem .75rem;overflow-y:auto;display:flex;flex-direction:column}
+    nav.sidenav ul{flex-direction:column;overflow:visible}
+    .side-actions{margin-top:auto}
+    main{margin-left:235px;padding:2rem}
+  }
 "#;
 
-fn nav_html(role: &str) -> String {
-    let users_link = if role == "admin" {
-        "<a href=\"/users\">Utilisateurs</a>"
+fn nav_html(role: &str, active: Option<&str>, csrf: &str) -> String {
+    let users_label = if role == "admin" {
+        "Utilisateurs"
     } else {
-        "<a href=\"/users\">Mon compte</a>"
+        "Mon compte"
     };
+    let items = [
+        ("Tableau de bord", "/", "dashboard"),
+        ("Vouchers", "/vouchers", "vouchers"),
+        ("Sessions", "/sessions", "sessions"),
+        ("RGPD", "/privacy", "privacy"),
+        ("Audit", "/audit", "audit"),
+        (users_label, "/users", "users"),
+    ];
+    let links: String = items
+        .iter()
+        .map(|(label, href, id)| {
+            let current = if active == Some(id) {
+                " aria-current=\"page\""
+            } else {
+                ""
+            };
+            format!(r#"<li><a href="{href}"{current}>{label}</a></li>"#)
+        })
+        .collect();
     format!(
-        "<nav><a href=\"/\">Tableau de bord</a><a href=\"/vouchers\">Vouchers</a><a href=\"/sessions\">Sessions</a><a href=\"/privacy\">RGPD</a><a href=\"/audit\">Audit</a>{users_link}</nav>"
+        r#"<nav class="sidenav" aria-label="Navigation principale">
+  <p class="brand"><span class="dot" aria-hidden="true"></span>Portail Wi-Fi</p>
+  <ul>{links}</ul>
+  <div class="side-actions">
+    <form method="post" action="/logout">
+      <input type="hidden" name="_csrf" value="{csrf}">
+      <button type="submit" class="link-btn">Déconnexion</button>
+    </form>
+  </div>
+</nav>"#
     )
 }
 
@@ -843,9 +896,25 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             .unwrap_or_else(|e| e.into_inner());
         h.degraded()
     };
-    let driver_status = match (&state.driver, driver_degraded) {
-        (None, _) => "Mode DRY-RUN (contrôleur non configuré)".to_string(),
-        (Some(_), false) => "Contrôleur Wi-Fi : <strong>opérationnel</strong>".to_string(),
+    let vouchers_actifs: i64 = sqlx::query_scalar(crate::db::q(
+        "SELECT COUNT(*) FROM vouchers WHERE (expires_at IS NULL OR expires_at > ?) AND used_count < max_devices",
+    ))
+    .bind(now_ts())
+    .fetch_one(&state.pool)
+    .await
+    .unwrap_or(0);
+
+    let (driver_num, driver_lbl, driver_class) = match (&state.driver, driver_degraded) {
+        (None, _) => (
+            "—".to_string(),
+            "Mode DRY-RUN (contrôleur non configuré)".to_string(),
+            String::new(),
+        ),
+        (Some(_), false) => (
+            "OK".to_string(),
+            "Contrôleur Wi-Fi opérationnel".to_string(),
+            "badge-ok".to_string(),
+        ),
         (Some(_), true) => {
             let pending: i64 = sqlx::query_scalar(crate::db::q(
                 "SELECT COUNT(*) FROM pending_authorizations WHERE expires_at > ?",
@@ -854,8 +923,10 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
             .fetch_one(&state.pool)
             .await
             .unwrap_or(0);
-            format!(
-                "Contrôleur Wi-Fi : <strong>en échec</strong> — {pending} autorisation(s) en attente de reprise automatique"
+            (
+                pending.to_string(),
+                "Autorisation(s) en attente — contrôleur en échec, reprise automatique".to_string(),
+                "badge-err".to_string(),
             )
         }
     };
@@ -869,11 +940,24 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Administration Portail</h1>
-    <p>Sessions actives : <strong>{active_sessions}</strong></p>
-    <p>{driver_status}</p>
+    <section class="stats" aria-label="Vue d'ensemble">
+      <div class="stat">
+        <p class="num">{active_sessions}</p>
+        <p class="lbl">Sessions invités actives</p>
+      </div>
+      <div class="stat">
+        <p class="num">{vouchers_actifs}</p>
+        <p class="lbl">Vouchers actifs</p>
+      </div>
+      <div class="stat">
+        <p class="num {driver_class}">{driver_num}</p>
+        <p class="lbl">{driver_lbl}</p>
+      </div>
+    </section>
 
     <section>
       <h2>Générer un Bon (Voucher)</h2>
@@ -943,20 +1027,15 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <button type="submit">Enregistrer</button>
       </form>
     </section>
-
-    <section>
-      <h2>Session</h2>
-      <form method="post" action="/logout">
-        <input type="hidden" name="_csrf" value="{session_csrf}">
-        <button type="submit">Se déconnecter</button>
-      </form>
-    </section>
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("dashboard"), &session.csrf),
         session_csrf = session.csrf,
-        driver_status = driver_status,
+        driver_num = driver_num,
+        driver_lbl = driver_lbl,
+        driver_class = driver_class,
+        vouchers_actifs = vouchers_actifs,
         chk_landing = if landing_enabled { "checked" } else { "" },
         landing_url = landing_url,
         landing_label = landing_label,
@@ -1114,8 +1193,9 @@ async fn privacy_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Données personnelles (RGPD)</h1>
     <p><a href="/">Retour au tableau de bord</a></p>
 
@@ -1147,7 +1227,7 @@ async fn privacy_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("privacy"), &session.csrf),
     );
     Html(html).into_response()
 }
@@ -1207,8 +1287,9 @@ async fn vouchers_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Bons d'accès (Vouchers)</h1>
     <section>
       <table>
@@ -1221,7 +1302,7 @@ async fn vouchers_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("vouchers"), &session.csrf),
         pager = pager_html("/vouchers", page, has_more),
     );
     Html(html).into_response()
@@ -1327,8 +1408,9 @@ async fn sessions_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Sessions actives</h1>
     <section>
       <table>
@@ -1341,7 +1423,7 @@ async fn sessions_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("sessions"), &session.csrf),
         pager = pager_html("/sessions", page, has_more),
     );
     Html(html).into_response()
@@ -1453,8 +1535,9 @@ async fn audit_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Journal d'audit</h1>
     <p>Événements paginés (horodatage Unix). Les mêmes événements sont émis dans les logs JSON et, si <code>SYSLOG_HOST</code> est défini, vers votre serveur syslog.</p>
     <section>
@@ -1468,7 +1551,7 @@ async fn audit_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("audit"), &session.csrf),
         pager = pager_html("/audit", page, has_more),
     );
     Html(html).into_response()
@@ -2024,8 +2107,9 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>{users_title}</h1>
     {admin_sections}
     <section>
@@ -2057,7 +2141,7 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("users"), &session.csrf),
         session_csrf = session.csrf,
         totp_options = rows
             .iter()
@@ -2447,8 +2531,9 @@ async fn totp_setup_page(
 <style>{BASE_STYLE}</style>
 </head>
 <body>
-  <main>
-    {nav}
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
     <h1>Activer la 2FA pour {username}</h1>
     {err_html}
     <section>
@@ -2469,7 +2554,7 @@ async fn totp_setup_page(
   </main>
 </body>
 </html>"#,
-        nav = nav_html(&session.role),
+        nav = nav_html(&session.role, Some("users"), &session.csrf),
         username = escape_html(username),
         otpauth_html = escape_html(&otpauth),
         csrf = session.csrf,
