@@ -3,6 +3,16 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.7.0] - 2026-12-17
+
+### Ajouté
+- **Gestion des constructeurs depuis l'administration** (nouvelle page « Constructeur », réservée aux administrateurs) : choix du constructeur (UniFi, Omada, Meraki, Mist, Aruba, Catalyst 9800, Huawei ou DRY-RUN) et de tous ses champs, sans toucher au docker compose. Les secrets (mots de passe API, clés Meraki/Mist, secrets RADIUS et Huawei) sont **chiffrés AES-256-GCM** avec la clé maître avant stockage en base, jamais réaffichés (masqués, vide = valeur conservée). Les variables d'environnement restent supportées : la valeur enregistrée en base est prioritaire (un avertissement est journalisé en cas de divergence). L'application des changements requiert un redémarrage du conteneur (mentionné dans la page). Événement d'audit `driver_updated` (sans valeurs secrètes).
+- **Icône et logo du produit** : symbole Wi-Fi public sobre (SVG, arcs émeraude sur tuile sombre) — `assets/logo.svg`, favicon `/favicon.svg` servi par le portail et l'administration, glyphe dans la navigation.
+
+### Modifié
+- **Thème de l'administration réglable** : nouvelle section « Apparence de l'administration » — Automatique (suit le système, par défaut), Sombre ou Clair ; appliqué à toutes les pages d'administration.
+- **Thème « Portail » retiré** : le portail invité propose désormais les thèmes Clair et Sombre (les installations ayant enregistré l'ancien thème « portail » basculent sur Sombre). La validation du contraste de la couleur principale s'applique aux deux thèmes.
+
 ## [0.6.0] - 2026-12-17
 
 ### Modifié

@@ -823,3 +823,205 @@ async fn enregistrement_personnalisation_sans_champs_landing_reussit() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 }
+
+#[tokio::test]
+async fn constructeur_enregistre_le_driver_avec_secret_chiffre() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    let session_cookie = cookie_value(resp.headers(), "admin_session").unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/constructeur", Some(&session_cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Constructeur Wi-Fi"));
+    assert!(page.contains("Serveur RADIUS intégré"));
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&session_cookie)))
+        .await
+        .unwrap();
+    let dashboard = body_text(resp.into_body()).await;
+    let session_csrf = dashboard
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/constructeur",
+            Some(&session_cookie),
+            &format!(
+                "_csrf={session_csrf}&driver=aruba&aruba_auth_url=&radius_secret=secret-radius-test-2026&radius_listen=0.0.0.0:1812"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let pool = &app.state.pool;
+    assert_eq!(
+        captive_portal::db::get_setting(pool, "driver")
+            .await
+            .as_deref(),
+        Some("aruba")
+    );
+    let secret = captive_portal::db::get_setting(pool, "radius_secret")
+        .await
+        .unwrap();
+    assert_ne!(secret, "secret-radius-test-2026");
+    let decrypted =
+        captive_portal::crypto::decrypt_secret(&secret, &app.state.config.master_key).unwrap();
+    assert_eq!(decrypted, "secret-radius-test-2026");
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/constructeur",
+            Some(&session_cookie),
+            &format!("_csrf={session_csrf}&driver=omada"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Configuration incomplète"));
+}
+
+#[tokio::test]
+async fn apparence_admin_theme_sombre_clair() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    let session_cookie = cookie_value(resp.headers(), "admin_session").unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&session_cookie)))
+        .await
+        .unwrap();
+    let dashboard = body_text(resp.into_body()).await;
+    assert!(dashboard.contains("Apparence de l'administration"));
+    let session_csrf = dashboard
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/settings/apparence",
+            Some(&session_cookie),
+            &format!("_csrf={session_csrf}&admin_theme=light"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&session_cookie)))
+        .await
+        .unwrap();
+    let dashboard = body_text(resp.into_body()).await;
+    assert!(dashboard.contains("class=\"t-light\""));
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/settings/apparence",
+            Some(&session_cookie),
+            &format!("_csrf={session_csrf}&admin_theme=rose"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn favicon_svg_servi() {
+    let app = setup().await;
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/favicon.svg", None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/svg+xml")
+    );
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("<svg"));
+}

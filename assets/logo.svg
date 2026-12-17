@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Portail Wi-Fi — accès invité sécurisé">
+  <rect width="512" height="512" rx="112" fill="#0b0f1a"/>
+  <g fill="none" stroke="#34d399" stroke-width="34" stroke-linecap="round">
+    <path d="M126 242a182 182 0 0 1 260 0"/>
+    <path d="M178 300a110 110 0 0 1 156 0"/>
+  </g>
+  <circle cx="256" cy="366" r="32" fill="#34d399"/>
+</svg>
