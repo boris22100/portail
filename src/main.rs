@@ -9,8 +9,9 @@ use std::{env, net::SocketAddr, net::TcpStream, process, sync::Arc, time::Durati
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 
-/// Résout un identifiant UniFi : la variable d'environnement est prioritaire et
-/// persistée chiffrée en base ; sinon lecture déchiffrée depuis la base.
+/// Résout un réglage de constructeur : la valeur en base (page Constructeur,
+/// chiffrée au repos) est prioritaire ; sinon la variable d'environnement est
+/// utilisée et persistée chiffrée en base.
 async fn resolve_credential(
     pool: &DbPool,
     key: &str,
@@ -18,25 +19,28 @@ async fn resolve_credential(
     env_value: Option<&String>,
     master_key: &[u8; 32],
 ) -> Option<String> {
+    if let Some(db_value) = db::get_setting_decrypted(pool, key, master_key).await {
+        if let Some(env) = env_value {
+            if env != &db_value {
+                warn!(
+                    setting = key,
+                    "Valeur en base prioritaire sur {env_var} (page Constructeur)"
+                );
+            }
+        }
+        return Some(db_value);
+    }
     if let Some(value) = env_value {
         if let Err(e) = db::set_setting_encrypted(pool, key, value, master_key).await {
-            error!(setting = key, error = %e, "Échec du chiffrement de l'identifiant en base");
+            error!(setting = key, error = %e, "Échec du chiffrement du réglage en base");
         }
         return Some(value.clone());
     }
-    match db::get_setting_decrypted(pool, key, master_key).await {
-        Some(value) => {
-            info!(
-                setting = key,
-                "Identifiant UniFi lu depuis la base (chiffré au repos)"
-            );
-            Some(value)
-        }
-        None => {
-            info!(setting = key, env_var, "Identifiant UniFi non configuré");
-            None
-        }
-    }
+    info!(
+        setting = key,
+        env_var, "Réglage de constructeur non configuré"
+    );
+    None
 }
 
 #[tokio::main]
@@ -74,7 +78,7 @@ async fn main() -> Result<()> {
         .with_env_filter(env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
 
-    let cfg = AppConfig::from_env()?;
+    let mut cfg = AppConfig::from_env()?;
     let pool = match cfg.db_backend.as_str() {
         "postgres" => match &cfg.database_url {
             Some(url) => db::init_db_from_url(url).await?,
@@ -122,6 +126,160 @@ async fn main() -> Result<()> {
         &cfg.master_key,
     )
     .await;
+
+    cfg.unifi_url = unifi_url.clone();
+    cfg.unifi_user = unifi_user.clone();
+    cfg.unifi_pass = unifi_pass.clone();
+    cfg.omada_url = resolve_credential(
+        &pool,
+        "omada_url",
+        "OMADA_URL",
+        cfg.omada_url.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.omada_controller_id = resolve_credential(
+        &pool,
+        "omada_controller_id",
+        "OMADA_CONTROLLER_ID",
+        cfg.omada_controller_id.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.omada_operator_name = resolve_credential(
+        &pool,
+        "omada_operator_name",
+        "OMADA_OPERATOR_NAME",
+        cfg.omada_operator_name.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.omada_operator_password = resolve_credential(
+        &pool,
+        "omada_operator_password",
+        "OMADA_OPERATOR_PASSWORD",
+        cfg.omada_operator_password.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.meraki_api_key = resolve_credential(
+        &pool,
+        "meraki_api_key",
+        "MERAKI_API_KEY",
+        cfg.meraki_api_key.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.meraki_network_id = resolve_credential(
+        &pool,
+        "meraki_network_id",
+        "MERAKI_NETWORK_ID",
+        cfg.meraki_network_id.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.meraki_base_url = resolve_credential(
+        &pool,
+        "meraki_base_url",
+        "MERAKI_BASE_URL",
+        cfg.meraki_base_url.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.mist_api_secret = resolve_credential(
+        &pool,
+        "mist_api_secret",
+        "MIST_API_SECRET",
+        cfg.mist_api_secret.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.mist_wlan_id = resolve_credential(
+        &pool,
+        "mist_wlan_id",
+        "MIST_WLAN_ID",
+        cfg.mist_wlan_id.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.mist_portal_url = resolve_credential(
+        &pool,
+        "mist_portal_url",
+        "MIST_PORTAL_URL",
+        cfg.mist_portal_url.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.aruba_auth_url = resolve_credential(
+        &pool,
+        "aruba_auth_url",
+        "ARUBA_AUTH_URL",
+        cfg.aruba_auth_url.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.radius_secret = resolve_credential(
+        &pool,
+        "radius_secret",
+        "RADIUS_SECRET",
+        cfg.radius_secret.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.huawei_ac_endpoint = resolve_credential(
+        &pool,
+        "huawei_ac_endpoint",
+        "HUAWEI_AC_ENDPOINT",
+        cfg.huawei_ac_endpoint.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+    cfg.huawei_secret = resolve_credential(
+        &pool,
+        "huawei_secret",
+        "HUAWEI_SECRET",
+        cfg.huawei_secret.as_ref(),
+        &cfg.master_key,
+    )
+    .await;
+
+    for (field, key) in [
+        ("unifi_is_os", "unifi_is_os"),
+        ("unifi_insecure_tls", "unifi_insecure_tls"),
+        ("omada_insecure_tls", "omada_insecure_tls"),
+    ] {
+        if let Some(v) = db::get_setting(&pool, key).await {
+            let parsed = match v.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => continue,
+            };
+            match field {
+                "unifi_is_os" => cfg.unifi_is_os = parsed,
+                "unifi_insecure_tls" => cfg.unifi_insecure_tls = parsed,
+                "omada_insecure_tls" => cfg.omada_insecure_tls = parsed,
+                _ => {}
+            }
+        }
+    }
+    if let Some(v) = db::get_setting(&pool, "meraki_ssid_number").await {
+        if let Ok(n) = v.parse::<u8>() {
+            cfg.meraki_ssid_number = Some(n);
+        }
+    }
+    if let Some(l) = db::get_setting(&pool, "radius_listen").await {
+        if !l.is_empty() {
+            cfg.radius_listen = l;
+        }
+    }
+    if let Some(d) = db::get_setting(&pool, "driver").await {
+        if !d.is_empty() {
+            if env::var("DRIVER").ok().filter(|s| !s.is_empty()).is_some() {
+                warn!("Réglage « driver » en base prioritaire sur DRIVER (page Constructeur)");
+            }
+            cfg.driver = d;
+        }
+    }
 
     let driver: Option<Arc<dyn CaptiveDriver>> = match cfg.driver.as_str() {
         "unifi" => match (&unifi_url, &unifi_user, &unifi_pass) {

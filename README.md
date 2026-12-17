@@ -1,13 +1,18 @@
 # Portail
 
+<p align="center">
+  <img src="assets/logo.svg" alt="Portail Wi-Fi — accès invité sécurisé" width="120">
+</p>
+
 [![CI & Docker Release](https://github.com/boris22100/portail/actions/workflows/ci.yml/badge.svg)](https://github.com/boris22100/portail/actions/workflows/ci.yml)
 
 Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les contrôleurs et points d'accès **UniFi, TP-Link Omada, Cisco Meraki, Cisco Catalyst 9800, HPE Aruba, HPE Juniper Mist et Huawei**. Binaire statique en image Docker `FROM scratch` (`amd64` + `arm64`), **0 CVE système**, administration **100 % française**.
 
 ## Fonctionnalités
 
-- **Constructeurs supportés** : UniFi, TP-Link Omada, Cisco Meraki, Cisco Catalyst 9800, HPE Aruba, HPE Juniper Mist, Huawei — un driver par constructeur, sélectionné par la variable `DRIVER`.
-- **Portail invité** personnalisable : titre, couleur, 3 thèmes, page de connexion client bilingue (`fr`/`en`).
+- **Constructeurs supportés** : UniFi, TP-Link Omada, Cisco Meraki, Cisco Catalyst 9800, HPE Aruba, HPE Juniper Mist, Huawei — configurables **depuis l'administration** (page « Constructeur », secrets chiffrés AES-256-GCM en base) ou par variables d'environnement.
+- **Portail invité** personnalisable : titre, couleur, thèmes clair/sombre, page de connexion client bilingue (`fr`/`en`).
+- **Administration** : interface sombre/clair (réglable, thème automatique par défaut), navigation type tableau de bord, accessibilité WCAG 2.1 AA.
 - **Authentification** : mot de passe partagé (Argon2id) ou bons d'accès (vouchers).
 - **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte, **serveur RADIUS intégré** pour les constructeurs qui valident l'accès côté NAS (Aruba, Catalyst 9800, Huawei).
 - **Accueil personnalisé** : après connexion, écran de choix (Internet / site de l'établissement / infos & activités) et page d'informations configurable — sans upload, images et médias par URL.

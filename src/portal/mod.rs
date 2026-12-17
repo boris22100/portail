@@ -66,9 +66,32 @@ pub struct RedirectForm {
     pub extras: std::collections::HashMap<String, String>,
 }
 
+pub const FAVICON_SVG: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="64" height="64" role="img" aria-label="Portail Wi-Fi">
+  <rect width="512" height="512" rx="112" fill="#0b0f1a"/>
+  <g fill="none" stroke="#34d399" stroke-width="34" stroke-linecap="round">
+    <path d="M126 242a182 182 0 0 1 260 0"/>
+    <path d="M178 300a110 110 0 0 1 156 0"/>
+  </g>
+  <circle cx="256" cy="366" r="32" fill="#34d399"/>
+</svg>
+"##;
+
+pub async fn favicon() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "image/svg+xml"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        FAVICON_SVG,
+    )
+        .into_response()
+}
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(|| async { (StatusCode::OK, "ok") }))
+        .route("/favicon.svg", get(favicon))
         .route("/guest/s/{site}/", get(show_portal))
         .route("/guest/s/{site}", get(show_portal))
         .route("/guest/s/{site}/authorize", post(authorize_guest))
@@ -76,7 +99,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/guest/s/{site}/info", get(show_info))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src https:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
@@ -179,13 +202,13 @@ async fn shell_settings(state: &AppState) -> (String, String) {
     let theme = get_setting(&state.pool, "portal_theme")
         .await
         .map(|t| {
-            if t == "bowiz" {
-                "portail".to_string()
+            if t == "light" {
+                "light".to_string()
             } else {
-                t
+                "dark".to_string()
             }
         })
-        .unwrap_or_else(|| "portail".into());
+        .unwrap_or_else(|| "dark".into());
     (theme, color)
 }
 
@@ -199,6 +222,7 @@ async fn shell_page(state: &AppState, page_title: &str, body: &str) -> Html<Stri
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{title}</title>
 <style>
   {vars}
@@ -339,7 +363,6 @@ fn theme_css(theme: &str, primary_color: &str) -> String {
         "dark" => format!(
             ":root{{--bg:#0f172a;--card:#1e293b;--text:#f8fafc;--muted:#cbd5e1;--border:#334155;--input-bg:#0f172a;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}}"
         ),
-        "portail" => ":root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input-bg:#090d16;--btn:#047857;--btn-text:#ffffff;--err-bg:#450a0a;--err-text:#fecaca;}".to_string(),
         _ => format!(
             ":root{{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#d1d5db;--input-bg:#ffffff;--btn:{primary_color};--btn-text:#ffffff;--err-bg:#fee2e2;--err-text:#991b1b;}}"
         ),
@@ -452,13 +475,13 @@ async fn render_page(
     let theme = get_setting(&state.pool, "portal_theme")
         .await
         .map(|t| {
-            if t == "bowiz" {
-                "portail".to_string()
+            if t == "light" {
+                "light".to_string()
             } else {
-                t
+                "dark".to_string()
             }
         })
-        .unwrap_or_else(|| "portail".into());
+        .unwrap_or_else(|| "dark".into());
     let rgpd = escape_html(
         &get_setting(&state.pool, "rgpd_notice")
             .await
@@ -493,6 +516,7 @@ async fn render_page(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{title}</title>
 <style>
   {vars}
@@ -1050,7 +1074,7 @@ async fn render_handoff(
             );
             info!(url = %url, "Handoff navigateur : formulaire constructeur");
             let csp = format!(
-                "default-src 'none'; style-src 'unsafe-inline'; img-src https:; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
+                "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https:; form-action 'self' {}; frame-ancestors 'none'; base-uri 'none'",
                 redirect_host(&url).unwrap_or_default()
             );
             let mut resp = Html(format!(
@@ -1059,6 +1083,7 @@ async fn render_handoff(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{title}</title>
 <style>
   {vars}

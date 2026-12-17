@@ -279,10 +279,13 @@ fn pager_html(base: &str, page: u32, has_more: bool) -> String {
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/favicon.svg", get(crate::portal::favicon))
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/settings", post(save_settings))
         .route("/settings/landing", post(save_landing_settings))
+        .route("/settings/apparence", post(save_appearance))
+        .route("/constructeur", get(driver_page).post(save_driver))
         .route("/vouchers", get(vouchers_page))
         .route("/vouchers", post(create_voucher))
         .route("/vouchers/delete", get(confirm_delete_voucher).post(delete_voucher))
@@ -301,7 +304,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"),
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; frame-ancestors 'none'"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             header::X_FRAME_OPTIONS,
@@ -365,9 +368,9 @@ fn redirect_login() -> Response {
 fn html_error(status: StatusCode, title: &str, message: &str) -> Response {
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="t-auto">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{title} - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -402,9 +405,9 @@ fn confirm_page(
         .collect();
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="t-auto">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>{title} - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -454,14 +457,15 @@ async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<AdminSes
 
 const BASE_STYLE: &str = r#"
   :root{--bg:#0b0f1a;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#243044;--input:#0b0f1a;--th:#0d1322;--accent:#065f46;--link:#34d399;--err-bg:#450a0a;--err-text:#fecaca;--sidebar:#0d1322;--ok:#34d399}
-  @media (prefers-color-scheme: light){:root{--bg:#f1f5f9;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#d4dce6;--input:#ffffff;--th:#f1f5f9;--accent:#1d4ed8;--link:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b;--sidebar:#ffffff;--ok:#047857}}
+  :root.t-light{--bg:#f1f5f9;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#d4dce6;--input:#ffffff;--th:#f1f5f9;--accent:#1d4ed8;--link:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b;--sidebar:#ffffff;--ok:#047857}
+  @media (prefers-color-scheme: light){:root.t-auto{--bg:#f1f5f9;--card:#ffffff;--text:#0f172a;--muted:#475569;--border:#d4dce6;--input:#ffffff;--th:#f1f5f9;--accent:#1d4ed8;--link:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b;--sidebar:#ffffff;--ok:#047857}}
   *{box-sizing:border-box}
   body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);margin:0;line-height:1.5}
   .skip{position:absolute;left:-10000px;background:var(--accent);color:#fff;padding:.6rem 1rem;border-radius:0 0 8px 0;z-index:30;font-weight:600}
   .skip:focus{left:0}
   nav.sidenav{background:var(--sidebar);border-bottom:1px solid var(--border);padding:.6rem 1rem}
   .brand{font-weight:700;font-size:1.05rem;margin:0 0 .6rem;display:flex;gap:.55rem;align-items:center}
-  .brand .dot{width:.65rem;height:.65rem;border-radius:50%;background:var(--link);flex-shrink:0}
+  .brand .logo{border-radius:6px;flex-shrink:0}
   nav.sidenav ul{list-style:none;margin:0;padding:0;display:flex;gap:.25rem;overflow-x:auto}
   nav.sidenav a{color:var(--link);text-decoration:none;font-weight:600;padding:.45rem .75rem;border-radius:8px;white-space:nowrap;display:block}
   nav.sidenav a:hover{background:var(--th)}
@@ -479,6 +483,7 @@ const BASE_STYLE: &str = r#"
   .badge-ok{color:var(--ok)}
   .badge-err{color:var(--err-text)}
   label{display:block;font-weight:600;margin-top:.85rem}
+  .hint{color:var(--muted);font-size:.85rem;margin:.25rem 0 0}
   input,textarea,select{width:100%;padding:.6rem;margin-top:.3rem;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:1rem}
   input[type=color]{height:2.75rem;padding:.2rem}
   button{padding:.65rem 1.3rem;background:var(--accent);color:#fff;border:0;border-radius:8px;font-weight:600;cursor:pointer}
@@ -510,6 +515,7 @@ fn nav_html(role: &str, active: Option<&str>, csrf: &str) -> String {
         ("Tableau de bord", "/", "dashboard"),
         ("Vouchers", "/vouchers", "vouchers"),
         ("Sessions", "/sessions", "sessions"),
+        ("Constructeur", "/constructeur", "constructeur"),
         ("RGPD", "/privacy", "privacy"),
         ("Audit", "/audit", "audit"),
         (users_label, "/users", "users"),
@@ -526,8 +532,8 @@ fn nav_html(role: &str, active: Option<&str>, csrf: &str) -> String {
         })
         .collect();
     format!(
-        r#"<nav class="sidenav" aria-label="Navigation principale">
-  <p class="brand"><span class="dot" aria-hidden="true"></span>Portail Wi-Fi</p>
+        r##"<nav class="sidenav" aria-label="Navigation principale">
+  <p class="brand"><svg class="logo" width="22" height="22" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><rect width="512" height="512" rx="112" fill="#0b0f1a"/><g fill="none" stroke="#34d399" stroke-width="34" stroke-linecap="round"><path d="M126 242a182 182 0 0 1 260 0"/><path d="M178 300a110 110 0 0 1 156 0"/></g><circle cx="256" cy="366" r="32" fill="#34d399"/></svg>Portail Wi-Fi</p>
   <ul>{links}</ul>
   <div class="side-actions">
     <form method="post" action="/logout">
@@ -535,8 +541,16 @@ fn nav_html(role: &str, active: Option<&str>, csrf: &str) -> String {
       <button type="submit" class="link-btn">Déconnexion</button>
     </form>
   </div>
-</nav>"#
+</nav>"##
     )
+}
+
+async fn admin_theme_class(pool: &crate::db::DbPool) -> String {
+    match crate::db::get_setting(pool, "admin_theme").await.as_deref() {
+        Some("light") => "t-light".to_string(),
+        Some("dark") => "t-dark".to_string(),
+        _ => "t-auto".to_string(),
+    }
 }
 
 async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -551,11 +565,12 @@ async fn login_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
     }
     let token = generate_session_token();
     let secure = cookie_secure(&state, &headers);
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Connexion - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -813,13 +828,13 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let theme = get_setting(&state.pool, "portal_theme")
         .await
         .map(|t| {
-            if t == "bowiz" {
-                "portail".to_string()
+            if t == "light" {
+                "light".to_string()
             } else {
-                t
+                "dark".to_string()
             }
         })
-        .unwrap_or_else(|| "portail".into());
+        .unwrap_or_else(|| "dark".into());
     let color = escape_html(
         &get_setting(&state.pool, "primary_color")
             .await
@@ -879,7 +894,6 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 
     let sel_light = if theme == "light" { "selected" } else { "" };
     let sel_dark = if theme == "dark" { "selected" } else { "" };
-    let sel_portail = if theme == "portail" { "selected" } else { "" };
 
     let active_sessions: i64 = sqlx::query_scalar(crate::db::q(
         "SELECT COUNT(*) FROM sessions WHERE expires_at > ?",
@@ -931,11 +945,30 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         }
     };
 
+    let theme_class = admin_theme_class(&state.pool).await;
+    let admin_theme = crate::db::get_setting(&state.pool, "admin_theme")
+        .await
+        .unwrap_or_default();
+    let sel_adm_auto = if admin_theme != "dark" && admin_theme != "light" {
+        "selected"
+    } else {
+        ""
+    };
+    let sel_adm_dark = if admin_theme == "dark" {
+        "selected"
+    } else {
+        ""
+    };
+    let sel_adm_light = if admin_theme == "light" {
+        "selected"
+    } else {
+        ""
+    };
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Admin - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -984,7 +1017,6 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         <input id="p_sub" type="text" name="portal_subtitle" value="{subtitle}">
         <label for="p_theme">Thème du portail</label>
         <select id="p_theme" name="portal_theme">
-          <option value="portail" {sel_portail}>Portail (Sombre &amp; Émeraude)</option>
           <option value="light" {sel_light}>Clair</option>
           <option value="dark" {sel_dark}>Sombre</option>
         </select>
@@ -1024,6 +1056,20 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
           <label for="i_images">Images (une ligne par image : <code>Description | https://exemple.fr/photo.jpg</code>, 10 max, hébergées sur vos propres serveurs)</label>
           <textarea id="i_images" name="info_images" rows="4" placeholder="La piscine | https://mon-etablissement.fr/piscine.jpg">{info_images}</textarea>
         </fieldset>
+        <button type="submit">Enregistrer</button>
+      </form>
+    </section>
+
+    <section>
+      <h2>Apparence de l'administration</h2>
+      <form method="post" action="/settings/apparence">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label for="a_theme">Thème de l'interface d'administration</label>
+        <select id="a_theme" name="admin_theme">
+          <option value="auto" {sel_adm_auto}>Automatique (suit votre système)</option>
+          <option value="dark" {sel_adm_dark}>Sombre</option>
+          <option value="light" {sel_adm_light}>Clair</option>
+        </select>
         <button type="submit">Enregistrer</button>
       </form>
     </section>
@@ -1184,11 +1230,12 @@ async fn privacy_page(
         None => String::new(),
     };
 
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>RGPD - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -1278,11 +1325,12 @@ async fn vouchers_page(
     }
     let has_more = page_offset(page) + PAGE_SIZE < total;
 
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Vouchers - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -1399,11 +1447,12 @@ async fn sessions_page(
     }
     let has_more = page_offset(page) + PAGE_SIZE < total;
 
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Sessions - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -1526,11 +1575,12 @@ async fn audit_page(
     }
     let has_more = page_offset(page) + PAGE_SIZE < total;
 
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Audit - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -1621,8 +1671,8 @@ async fn save_settings(
         );
     }
     let theme = match form.portal_theme.as_str() {
-        "light" | "dark" | "portail" => form.portal_theme.as_str(),
-        _ => "portail",
+        "light" => "light",
+        _ => "dark",
     };
 
     if form.portal_title.len() > 200
@@ -1636,7 +1686,7 @@ async fn save_settings(
         );
     }
 
-    if theme != "portail" {
+    {
         match contrast_ratio_vs_white(&form.primary_color) {
             Some(ratio) if ratio >= 4.5 => {}
             Some(ratio) => {
@@ -1798,6 +1848,820 @@ async fn save_landing_settings(
     )
     .await;
     Redirect::to("/").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AppearanceForm {
+    pub admin_theme: String,
+    pub _csrf: String,
+}
+
+async fn save_appearance(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<AppearanceForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    let theme = match form.admin_theme.as_str() {
+        "auto" | "dark" | "light" => form.admin_theme.as_str(),
+        _ => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Requête invalide",
+                "Le thème doit valoir auto, dark ou light.",
+            );
+        }
+    };
+    if let Err(e) = set_setting(&state.pool, "admin_theme", theme).await {
+        error!(error = %e, "Échec de l'enregistrement du thème d'administration");
+    }
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "settings_updated",
+        "admin_theme",
+    )
+    .await;
+    Redirect::to("/").into_response()
+}
+
+#[derive(Deserialize)]
+pub struct DriverForm {
+    pub driver: String,
+    pub unifi_url: Option<String>,
+    pub unifi_user: Option<String>,
+    pub unifi_pass: Option<String>,
+    pub unifi_is_os: Option<String>,
+    pub unifi_insecure_tls: Option<String>,
+    pub omada_url: Option<String>,
+    pub omada_controller_id: Option<String>,
+    pub omada_operator_name: Option<String>,
+    pub omada_operator_password: Option<String>,
+    pub omada_insecure_tls: Option<String>,
+    pub meraki_api_key: Option<String>,
+    pub meraki_network_id: Option<String>,
+    pub meraki_ssid_number: Option<String>,
+    pub meraki_base_url: Option<String>,
+    pub mist_api_secret: Option<String>,
+    pub mist_wlan_id: Option<String>,
+    pub mist_portal_url: Option<String>,
+    pub aruba_auth_url: Option<String>,
+    pub radius_secret: Option<String>,
+    pub radius_listen: Option<String>,
+    pub huawei_ac_endpoint: Option<String>,
+    pub huawei_secret: Option<String>,
+    pub _csrf: String,
+}
+
+const DRIVER_NAMES: &[&str] = &[
+    "none", "unifi", "omada", "meraki", "mist", "aruba", "catalyst", "huawei",
+];
+
+fn driver_option(driver: &str, current: &str) -> String {
+    let label = match driver {
+        "none" => "Aucun (mode DRY-RUN)",
+        "unifi" => "Ubiquiti UniFi",
+        "omada" => "TP-Link Omada",
+        "meraki" => "Cisco Meraki",
+        "mist" => "HPE Juniper Mist",
+        "aruba" => "HPE Aruba",
+        "catalyst" => "Cisco Catalyst 9800",
+        _ => "Huawei",
+    };
+    let sel = if driver == current { " selected" } else { "" };
+    format!(r#"<option value="{driver}"{sel}>{label}</option>"#)
+}
+
+fn field_input(
+    id: &str,
+    name: &str,
+    label: &str,
+    value: &str,
+    hint: &str,
+    input_type: &str,
+) -> String {
+    format!(
+        r#"          <label for="{id}">{label}</label>
+          <input id="{id}" type="{input_type}" name="{name}" value="{value}" aria-describedby="{id}_hint">
+          <p class="hint" id="{id}_hint">{hint}</p>"#
+    )
+}
+
+fn secret_input(id: &str, name: &str, label: &str, configured: bool) -> String {
+    let hint = if configured {
+        "Déjà configuré (chiffré en base) — laissez vide pour conserver la valeur actuelle."
+    } else {
+        "Non configuré."
+    };
+    format!(
+        r#"          <label for="{id}">{label}</label>
+          <input id="{id}" type="password" name="{name}" autocomplete="new-password" aria-describedby="{id}_hint">
+          <p class="hint" id="{id}_hint">{hint}</p>"#
+    )
+}
+
+fn checkbox_input(name: &str, label: &str, checked: bool) -> String {
+    let chk = if checked { " checked" } else { "" };
+    format!(
+        r#"          <label class="chk"><input type="checkbox" name="{name}" value="true"{chk}> {label}</label>"#
+    )
+}
+
+async fn driver_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent modifier la configuration du constructeur.",
+        );
+    }
+    let theme_class = admin_theme_class(&state.pool).await;
+    let active = state.config.driver.clone();
+
+    let dec = |k: &str| {
+        let pool = state.pool.clone();
+        let key = k.to_string();
+        let mk = state.config.master_key;
+        async move {
+            crate::db::get_setting_decrypted(&pool, &key, &mk)
+                .await
+                .unwrap_or_default()
+        }
+    };
+    let plain = |k: &str| {
+        let pool = state.pool.clone();
+        let key = k.to_string();
+        async move {
+            crate::db::get_setting(&pool, &key)
+                .await
+                .unwrap_or_default()
+        }
+    };
+
+    let (unifi_url, unifi_user, omada_url, omada_controller_id, omada_operator_name) = (
+        dec("unifi_url").await,
+        dec("unifi_user").await,
+        dec("omada_url").await,
+        dec("omada_controller_id").await,
+        dec("omada_operator_name").await,
+    );
+    let (meraki_network_id, meraki_base_url, meraki_ssid_number_db) = (
+        dec("meraki_network_id").await,
+        dec("meraki_base_url").await,
+        plain("meraki_ssid_number").await,
+    );
+    let (mist_wlan_id, mist_portal_url, aruba_auth_url, radius_listen, huawei_ac_endpoint) = (
+        dec("mist_wlan_id").await,
+        dec("mist_portal_url").await,
+        dec("aruba_auth_url").await,
+        plain("radius_listen").await,
+        dec("huawei_ac_endpoint").await,
+    );
+    let has_unifi_pass = !dec("unifi_pass").await.is_empty();
+    let has_omada_pass = !dec("omada_operator_password").await.is_empty();
+    let has_meraki_key = !dec("meraki_api_key").await.is_empty();
+    let has_mist_secret = !dec("mist_api_secret").await.is_empty();
+    let has_radius_secret = !dec("radius_secret").await.is_empty();
+    let has_huawei_secret = !dec("huawei_secret").await.is_empty();
+
+    let unifi_is_os_db = plain("unifi_is_os").await;
+    let unifi_insecure_tls_db = plain("unifi_insecure_tls").await;
+    let omada_insecure_tls_db = plain("omada_insecure_tls").await;
+    let parse_bool = |v: &str, default: bool| -> bool {
+        match v {
+            "true" => true,
+            "false" => false,
+            _ => default,
+        }
+    };
+    let unifi_is_os_val = if unifi_is_os_db.is_empty() {
+        state.config.unifi_is_os
+    } else {
+        parse_bool(&unifi_is_os_db, state.config.unifi_is_os)
+    };
+    let unifi_tls_val = if unifi_insecure_tls_db.is_empty() {
+        state.config.unifi_insecure_tls
+    } else {
+        parse_bool(&unifi_insecure_tls_db, state.config.unifi_insecure_tls)
+    };
+    let omada_tls_val = if omada_insecure_tls_db.is_empty() {
+        state.config.omada_insecure_tls
+    } else {
+        parse_bool(&omada_insecure_tls_db, state.config.omada_insecure_tls)
+    };
+
+    let options: String = DRIVER_NAMES
+        .iter()
+        .map(|d| driver_option(d, &active))
+        .collect();
+    let ssid_val = if meraki_ssid_number_db.is_empty() {
+        state
+            .config
+            .meraki_ssid_number
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    } else {
+        meraki_ssid_number_db.clone()
+    };
+
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="fr" class="{theme_class}">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<title>Constructeur - Portail</title>
+<style>{BASE_STYLE}</style>
+</head>
+<body>
+  <a class="skip" href='#contenu'>Aller au contenu principal</a>
+  {nav}
+  <main id="contenu">
+    <h1>Constructeur Wi-Fi</h1>
+    <section>
+      <p>Constructeur actif : <strong>{active_label}</strong>. Après enregistrement, redémarrez le conteneur (<code>docker compose restart</code>) pour appliquer les changements.</p>
+      <form method="post" action="/constructeur">
+        <input type="hidden" name="_csrf" value="{session_csrf}">
+        <label for="d_driver">Constructeur</label>
+        <select id="d_driver" name="driver">{options}</select>
+        <p class="hint">Les champs du constructeur non sélectionné sont ignorés. Les secrets sont chiffrés (AES-256-GCM) avant stockage en base et ne sont jamais réaffichés.</p>
+
+        <fieldset>
+          <legend>Ubiquiti UniFi</legend>
+{f_unifi_url}
+{f_unifi_user}
+{f_unifi_pass}
+{f_unifi_os}
+{f_unifi_tls}
+        </fieldset>
+
+        <fieldset>
+          <legend>TP-Link Omada</legend>
+{f_omada_url}
+{f_omada_id}
+{f_omada_name}
+{f_omada_pass}
+{f_omada_tls}
+        </fieldset>
+
+        <fieldset>
+          <legend>Cisco Meraki</legend>
+{f_meraki_key}
+{f_meraki_net}
+{f_meraki_ssid}
+{f_meraki_url}
+        </fieldset>
+
+        <fieldset>
+          <legend>HPE Juniper Mist</legend>
+{f_mist_secret}
+{f_mist_wlan}
+{f_mist_url}
+        </fieldset>
+
+        <fieldset>
+          <legend>HPE Aruba (portail externe + RADIUS intégré)</legend>
+{f_aruba_url}
+        </fieldset>
+
+        <fieldset>
+          <legend>Cisco Catalyst 9800 (EWA + RADIUS intégré)</legend>
+          <p class="hint">Aucun champ propre : le WLC envoie les requêtes RADIUS à ce portail (voir serveur RADIUS ci-dessous).</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Huawei (Portal V2 + RADIUS intégré)</legend>
+{f_huawei_ac}
+{f_huawei_secret}
+        </fieldset>
+
+        <fieldset>
+          <legend>Serveur RADIUS intégré (Aruba, Catalyst 9800, Huawei)</legend>
+{f_radius_secret}
+{f_radius_listen}
+        </fieldset>
+
+        <button type="submit">Enregistrer la configuration</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>"#,
+        nav = nav_html(&session.role, Some("constructeur"), &session.csrf),
+        session_csrf = session.csrf,
+        active_label = escape_html(&active),
+        options = options,
+        f_unifi_url = field_input(
+            "cu_url",
+            "unifi_url",
+            "URL du contrôleur (https://…)",
+            &escape_html(&unifi_url),
+            "Exemple : https://192.168.1.1",
+            "url"
+        ),
+        f_unifi_user = field_input(
+            "cu_user",
+            "unifi_user",
+            "Identifiant API",
+            &escape_html(&unifi_user),
+            "Compte local réservé à l'API.",
+            "text"
+        ),
+        f_unifi_pass = secret_input("cu_pass", "unifi_pass", "Mot de passe API", has_unifi_pass),
+        f_unifi_os = checkbox_input(
+            "unifi_is_os",
+            "UniFi Network (UniFi OS) — coché par défaut pour les contrôleurs récents",
+            unifi_is_os_val
+        ),
+        f_unifi_tls = checkbox_input(
+            "unifi_insecure_tls",
+            "Ne pas valider le certificat TLS (test uniquement)",
+            unifi_tls_val
+        ),
+        f_omada_url = field_input(
+            "co_url",
+            "omada_url",
+            "URL du contrôleur (https://…)",
+            &escape_html(&omada_url),
+            "Exemple : https://omada.mon-reseau.fr",
+            "url"
+        ),
+        f_omada_id = field_input(
+            "co_id",
+            "omada_controller_id",
+            "Identifiant du contrôleur (omadacId)",
+            &escape_html(&omada_controller_id),
+            "Visible dans l'URL d'administration Omada.",
+            "text"
+        ),
+        f_omada_name = field_input(
+            "co_name",
+            "omada_operator_name",
+            "Nom du compte Hotspot Operator",
+            &escape_html(&omada_operator_name),
+            "Compte dédié au portail captif.",
+            "text"
+        ),
+        f_omada_pass = secret_input(
+            "co_pass",
+            "omada_operator_password",
+            "Mot de passe du Hotspot Operator",
+            has_omada_pass
+        ),
+        f_omada_tls = checkbox_input(
+            "omada_insecure_tls",
+            "Ne pas valider le certificat TLS (test uniquement)",
+            omada_tls_val
+        ),
+        f_meraki_key = secret_input("cm_key", "meraki_api_key", "Clé API", has_meraki_key),
+        f_meraki_net = field_input(
+            "cm_net",
+            "meraki_network_id",
+            "Identifiant du réseau",
+            &escape_html(&meraki_network_id),
+            "Tableau de bord Meraki → Réseau.",
+            "text"
+        ),
+        f_meraki_ssid = field_input(
+            "cm_ssid",
+            "meraki_ssid_number",
+            "Numéro du SSID (0 à 14)",
+            &escape_html(&ssid_val),
+            "Le SSID doit être en mode « Click-through ».",
+            "number"
+        ),
+        f_meraki_url = field_input(
+            "cm_url",
+            "meraki_base_url",
+            "URL de l'API (optionnel)",
+            &escape_html(&meraki_base_url),
+            "Par défaut : https://api.meraki.com/api/v1",
+            "url"
+        ),
+        f_mist_secret = secret_input(
+            "ci_secret",
+            "mist_api_secret",
+            "Secret du portail captif",
+            has_mist_secret
+        ),
+        f_mist_wlan = field_input(
+            "ci_wlan",
+            "mist_wlan_id",
+            "Identifiant du WLAN",
+            &escape_html(&mist_wlan_id),
+            "Dashboard Mist → WLAN.",
+            "text"
+        ),
+        f_mist_url = field_input(
+            "ci_url",
+            "mist_portal_url",
+            "URL du portail Mist (optionnel)",
+            &escape_html(&mist_portal_url),
+            "Par défaut : https://portal.mist.com",
+            "url"
+        ),
+        f_aruba_url = field_input(
+            "ca_url",
+            "aruba_auth_url",
+            "URL du portail externe Aruba (optionnel)",
+            &escape_html(&aruba_auth_url),
+            "Laisser vide pour utiliser securelogin.arubanetworks.com par défaut.",
+            "url"
+        ),
+        f_huawei_ac = field_input(
+            "ch_ac",
+            "huawei_ac_endpoint",
+            "Adresse de l'AC (ip:port)",
+            &escape_html(&huawei_ac_endpoint),
+            "Exemple : 192.168.1.2:2000 (port Portal V2).",
+            "text"
+        ),
+        f_huawei_secret = secret_input(
+            "ch_secret",
+            "huawei_secret",
+            "Secret partagé Portal V2",
+            has_huawei_secret
+        ),
+        f_radius_secret = secret_input(
+            "cr_secret",
+            "radius_secret",
+            "Secret RADIUS partagé",
+            has_radius_secret
+        ),
+        f_radius_listen = field_input(
+            "cr_listen",
+            "radius_listen",
+            "Écoute UDP RADIUS",
+            &escape_html(&radius_listen),
+            "Par défaut : 0.0.0.0:1812. Limitez l'accès aux NAS (pare-feu).",
+            "text"
+        ),
+    );
+    Html(html).into_response()
+}
+
+async fn save_driver(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<DriverForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if session.role != "admin" {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Accès refusé",
+            "Seuls les administrateurs peuvent modifier la configuration du constructeur.",
+        );
+    }
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+    if !DRIVER_NAMES.contains(&form.driver.as_str()) {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "Constructeur inconnu.",
+        );
+    }
+
+    fn trim_opt(v: &Option<String>) -> &str {
+        v.as_deref().map(str::trim).unwrap_or_default()
+    }
+    let provided = |v: &Option<String>, max: usize| -> Result<Option<String>, Response> {
+        let t = trim_opt(v);
+        if t.len() > max {
+            return Err(html_error(
+                StatusCode::BAD_REQUEST,
+                "Requête invalide",
+                "Longueur maximale dépassée sur un des champs (500 caractères).",
+            ));
+        }
+        if t.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(t.to_string()))
+        }
+    };
+    let check_url = |v: &Option<String>| -> Result<(), Response> {
+        if let Some(u) = provided(v, 500)? {
+            if !crate::portal::validate_http_url(&u) {
+                return Err(html_error(
+                    StatusCode::BAD_REQUEST,
+                    "URL invalide",
+                    "Les URL doivent commencer par http:// ou https://.",
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    let mk = state.config.master_key;
+    let save_secret = |pool: &crate::db::DbPool, key: &str, val: &Option<String>| {
+        let pool = pool.clone();
+        let key = key.to_string();
+        let val = val.clone();
+        async move {
+            if let Some(v) = val {
+                crate::db::set_setting_encrypted(&pool, &key, &v, &mk).await
+            } else {
+                Ok(())
+            }
+        }
+    };
+    let save_plain = |pool: &crate::db::DbPool, key: &str, val: &Option<String>| {
+        let pool = pool.clone();
+        let key = key.to_string();
+        let val = val.clone();
+        async move {
+            if let Some(v) = val {
+                crate::db::set_setting(&pool, &key, &v).await
+            } else {
+                Ok(())
+            }
+        }
+    };
+
+    if let Err(resp) = check_url(&form.unifi_url)
+        .and(check_url(&form.omada_url))
+        .and(check_url(&form.meraki_base_url))
+        .and(check_url(&form.mist_portal_url))
+        .and(check_url(&form.aruba_auth_url))
+    {
+        return resp;
+    }
+
+    let radius_listen = match provided(&form.radius_listen, 100) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Some(l) = &radius_listen {
+        if l.parse::<std::net::SocketAddr>().is_err() {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Requête invalide",
+                "L'écoute RADIUS doit être une adresse ip:port valide (ex. : 0.0.0.0:1812).",
+            );
+        }
+    }
+
+    let ssid = match provided(&form.meraki_ssid_number, 4) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Some(s) = &ssid {
+        match s.parse::<u8>() {
+            Ok(n) if n <= 14 => {}
+            _ => {
+                return html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Requête invalide",
+                    "Le numéro de SSID Meraki doit être compris entre 0 et 14.",
+                );
+            }
+        }
+    }
+
+    let existing = |key: &str| {
+        let pool = state.pool.clone();
+        let key = key.to_string();
+        async move {
+            crate::db::get_setting_decrypted(&pool, &key, &mk)
+                .await
+                .unwrap_or_default()
+        }
+    };
+
+    let driver = form.driver.as_str();
+    let (
+        unifi_pass_cur,
+        omada_pass_cur,
+        meraki_key_cur,
+        mist_secret_cur,
+        radius_secret_cur,
+        huawei_secret_cur,
+    ) = (
+        existing("unifi_pass").await,
+        existing("omada_operator_password").await,
+        existing("meraki_api_key").await,
+        existing("mist_api_secret").await,
+        existing("radius_secret").await,
+        existing("huawei_secret").await,
+    );
+    let mut errors: Vec<String> = Vec::new();
+    let req = |cond: bool, msg: &str, errors: &mut Vec<String>| {
+        if !cond {
+            errors.push(msg.to_string());
+        }
+    };
+    let unifi_pass_new = provided(&form.unifi_pass, 500).ok().flatten();
+    let omada_pass_new = provided(&form.omada_operator_password, 500).ok().flatten();
+    let meraki_key_new = provided(&form.meraki_api_key, 500).ok().flatten();
+    let mist_secret_new = provided(&form.mist_api_secret, 500).ok().flatten();
+    let radius_secret_new = provided(&form.radius_secret, 500).ok().flatten();
+    let huawei_secret_new = provided(&form.huawei_secret, 500).ok().flatten();
+
+    match driver {
+        "unifi" => {
+            req(
+                !trim_opt(&form.unifi_url).is_empty(),
+                "UniFi : URL du contrôleur requise.",
+                &mut errors,
+            );
+            req(
+                !trim_opt(&form.unifi_user).is_empty(),
+                "UniFi : identifiant API requis.",
+                &mut errors,
+            );
+            req(
+                unifi_pass_new.is_some() || !unifi_pass_cur.is_empty(),
+                "UniFi : mot de passe API requis (ou conservez l'existant en laissant vide).",
+                &mut errors,
+            );
+        }
+        "omada" => {
+            req(
+                !trim_opt(&form.omada_url).is_empty(),
+                "Omada : URL du contrôleur requise.",
+                &mut errors,
+            );
+            req(
+                !trim_opt(&form.omada_controller_id).is_empty(),
+                "Omada : identifiant du contrôleur requis.",
+                &mut errors,
+            );
+            req(
+                !trim_opt(&form.omada_operator_name).is_empty(),
+                "Omada : nom du compte Hotspot Operator requis.",
+                &mut errors,
+            );
+            req(
+                omada_pass_new.is_some() || !omada_pass_cur.is_empty(),
+                "Omada : mot de passe requis (ou conservez l'existant).",
+                &mut errors,
+            );
+        }
+        "meraki" => {
+            req(
+                meraki_key_new.is_some() || !meraki_key_cur.is_empty(),
+                "Meraki : clé API requise (ou conservez l'existant).",
+                &mut errors,
+            );
+            req(
+                !trim_opt(&form.meraki_network_id).is_empty(),
+                "Meraki : identifiant du réseau requis.",
+                &mut errors,
+            );
+            req(
+                ssid.is_some() || state.config.meraki_ssid_number.is_some(),
+                "Meraki : numéro de SSID requis.",
+                &mut errors,
+            );
+        }
+        "mist" => {
+            req(
+                mist_secret_new.is_some() || !mist_secret_cur.is_empty(),
+                "Mist : secret du portail requis (ou conservez l'existant).",
+                &mut errors,
+            );
+            req(
+                !trim_opt(&form.mist_wlan_id).is_empty(),
+                "Mist : identifiant du WLAN requis.",
+                &mut errors,
+            );
+        }
+        "aruba" | "catalyst" => {
+            req(
+                radius_secret_new.is_some() || !radius_secret_cur.is_empty(),
+                format!("{driver} : secret RADIUS requis (ou conservez l'existant).").as_str(),
+                &mut errors,
+            );
+        }
+        "huawei" => {
+            req(
+                !trim_opt(&form.huawei_ac_endpoint).is_empty(),
+                "Huawei : adresse de l'AC (ip:port) requise.",
+                &mut errors,
+            );
+            req(
+                huawei_secret_new.is_some() || !huawei_secret_cur.is_empty(),
+                "Huawei : secret Portal V2 requis (ou conservez l'existant).",
+                &mut errors,
+            );
+            req(
+                radius_secret_new.is_some() || !radius_secret_cur.is_empty(),
+                "Huawei : secret RADIUS requis (ou conservez l'existant).",
+                &mut errors,
+            );
+        }
+        _ => {}
+    }
+    if !errors.is_empty() {
+        let list = errors
+            .iter()
+            .map(|e| format!("<li>{}</li>", escape_html(e)))
+            .collect::<String>();
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Configuration incomplète",
+            &format!("<ul>{list}</ul>"),
+        );
+    }
+
+    if let Err(e) = save_plain(&state.pool, "driver", &Some(form.driver.clone())).await {
+        error!(error = %e, "Échec de l'enregistrement du constructeur");
+    }
+    let (unifi_url_new, unifi_user_new) = (
+        provided(&form.unifi_url, 500).ok().flatten(),
+        provided(&form.unifi_user, 200).ok().flatten(),
+    );
+    let (omada_url_new, omada_id_new, omada_name_new) = (
+        provided(&form.omada_url, 500).ok().flatten(),
+        provided(&form.omada_controller_id, 200).ok().flatten(),
+        provided(&form.omada_operator_name, 200).ok().flatten(),
+    );
+    let (meraki_net_new, meraki_url_new, meraki_ssid_new) = (
+        provided(&form.meraki_network_id, 200).ok().flatten(),
+        provided(&form.meraki_base_url, 500).ok().flatten(),
+        ssid.clone(),
+    );
+    let (mist_wlan_new, mist_url_new, aruba_url_new) = (
+        provided(&form.mist_wlan_id, 200).ok().flatten(),
+        provided(&form.mist_portal_url, 500).ok().flatten(),
+        provided(&form.aruba_auth_url, 500).ok().flatten(),
+    );
+    let (huawei_ac_new, radius_listen_new) = (
+        provided(&form.huawei_ac_endpoint, 200).ok().flatten(),
+        radius_listen.clone(),
+    );
+    let bool_flag = |v: &Option<String>| -> Option<String> {
+        v.as_deref()
+            .map(|b| if b == "true" { "true" } else { "false" }.to_string())
+    };
+    let _ = (
+        save_secret(&state.pool, "unifi_url", &unifi_url_new).await,
+        save_secret(&state.pool, "unifi_user", &unifi_user_new).await,
+        save_secret(&state.pool, "unifi_pass", &unifi_pass_new).await,
+        save_plain(&state.pool, "unifi_is_os", &bool_flag(&form.unifi_is_os)).await,
+        save_plain(
+            &state.pool,
+            "unifi_insecure_tls",
+            &bool_flag(&form.unifi_insecure_tls),
+        )
+        .await,
+        save_secret(&state.pool, "omada_url", &omada_url_new).await,
+        save_secret(&state.pool, "omada_controller_id", &omada_id_new).await,
+        save_secret(&state.pool, "omada_operator_name", &omada_name_new).await,
+        save_secret(&state.pool, "omada_operator_password", &omada_pass_new).await,
+        save_plain(
+            &state.pool,
+            "omada_insecure_tls",
+            &bool_flag(&form.omada_insecure_tls),
+        )
+        .await,
+        save_secret(&state.pool, "meraki_api_key", &meraki_key_new).await,
+        save_secret(&state.pool, "meraki_network_id", &meraki_net_new).await,
+        save_plain(&state.pool, "meraki_ssid_number", &meraki_ssid_new).await,
+        save_secret(&state.pool, "meraki_base_url", &meraki_url_new).await,
+        save_secret(&state.pool, "mist_api_secret", &mist_secret_new).await,
+        save_secret(&state.pool, "mist_wlan_id", &mist_wlan_new).await,
+        save_secret(&state.pool, "mist_portal_url", &mist_url_new).await,
+        save_secret(&state.pool, "aruba_auth_url", &aruba_url_new).await,
+        save_secret(&state.pool, "radius_secret", &radius_secret_new).await,
+        save_plain(&state.pool, "radius_listen", &radius_listen_new).await,
+        save_secret(&state.pool, "huawei_ac_endpoint", &huawei_ac_new).await,
+        save_secret(&state.pool, "huawei_secret", &huawei_secret_new).await,
+    );
+
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "driver_updated",
+        &format!("driver={}", form.driver),
+    )
+    .await;
+    Redirect::to("/constructeur").into_response()
 }
 
 async fn create_voucher(
@@ -2098,11 +2962,12 @@ async fn users_page(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         ("Mon compte", String::new())
     };
 
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>Utilisateurs - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
@@ -2502,7 +3367,7 @@ async fn toggle_totp(
 }
 
 async fn totp_setup_page(
-    _state: &AppState,
+    state: &AppState,
     session: &AdminSession,
     username: &str,
     secret: &str,
@@ -2522,11 +3387,12 @@ async fn totp_setup_page(
     let err_html = error_msg
         .map(|e| format!("<div class=\"err\" role=\"alert\">{}</div>", escape_html(e)))
         .unwrap_or_default();
+    let theme_class = admin_theme_class(&state.pool).await;
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="fr">
+<html lang="fr" class="{theme_class}">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>2FA - Portail</title>
 <style>{BASE_STYLE}</style>
 </head>
