@@ -1072,3 +1072,66 @@ async fn dashboard_affiche_activite_et_top_clients() {
     assert!(page.contains("<td>aa:bb:cc:dd:ee:02</td><td>1</td>"));
     assert!(page.contains("à 01h00 (UTC)"));
 }
+
+#[tokio::test]
+async fn dashboard_filtre_periode_et_ventilation_methode() {
+    let app = setup().await;
+    let cookie = login(&app, "admin", "mot-de-passe-de-test-solide").await;
+
+    let now = db::now_ts();
+    let today = now.div_euclid(86400);
+    let seeds: [(&str, i64, &str); 3] = [
+        ("aa:bb:cc:dd:ee:10", 0, "voucher"),
+        ("aa:bb:cc:dd:ee:11", 0, "voucher"),
+        ("aa:bb:cc:dd:ee:12", 1, "password"),
+    ];
+    for (mac, offset_days, methode) in seeds {
+        let authorized = (today - offset_days) * 86400 + 3600;
+        sqlx::query(
+            "INSERT INTO sessions (id, client_mac, ap_mac, driver_type, auth_method, authorized_at, expires_at, consent_version, site)
+             VALUES (?, ?, NULL, 'none', ?, ?, ?, '1', '')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(mac)
+        .bind(methode)
+        .bind(authorized)
+        .bind(authorized + 7200)
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn fetch(app: &TestApp, cookie: &str, periode: &str) -> String {
+        let resp = app
+            .admin
+            .clone()
+            .oneshot(get(&format!("/{periode}"), Some(cookie)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_text(resp.into_body()).await
+    }
+
+    let defaut = fetch(&app, &cookie, "").await;
+    assert!(
+        defaut.contains("Répartition par méthode d&#39;authentification")
+            || defaut.contains("Répartition par méthode d'authentification")
+    );
+    assert!(defaut.contains("Bon (voucher)"));
+    assert!(defaut.contains("<td>Bon (voucher)</td><td>2</td>"));
+    assert!(defaut.contains("<td>Mot de passe</td><td>1</td>"));
+    assert_eq!(defaut.matches("class=\"bar\"").count(), 7);
+    assert!(defaut.contains("value=\"7j\" selected"));
+
+    let h24 = fetch(&app, &cookie, "?periode=24h").await;
+    assert_eq!(h24.matches("class=\"bar\"").count(), 24);
+    assert!(h24.contains("value=\"24h\" selected"));
+    assert!(h24.contains("par heure"));
+
+    let j30 = fetch(&app, &cookie, "?periode=30j").await;
+    assert_eq!(j30.matches("class=\"bar\"").count(), 30);
+    assert!(j30.contains("value=\"30j\" selected"));
+
+    let invalide = fetch(&app, &cookie, "?periode=bogus").await;
+    assert_eq!(invalide.matches("class=\"bar\"").count(), 7);
+}

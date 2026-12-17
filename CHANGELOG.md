@@ -3,6 +3,13 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.7.2] - 2026-12-17
+
+### Ajouté
+- **Filtre de période sur le tableau de bord** : le graphique « Activité des connexions » accepte trois périodes — **24 heures** (créneaux horaires), **7 jours** (par défaut) et **30 jours** (par jour) — via un formulaire sans JavaScript (valeur invalide : retour au 7 jours).
+- **Ventilation par méthode d'authentification** : les barres du graphique sont empilées par méthode (bon/voucher, mot de passe, autre) avec **légende colorée**, complétées par un **tableau « Répartition par méthode d'authentification »** (compteurs exacts sur la période sélectionnée).
+- Aucune donnée nouvelle collectée : les ventilations proviennent de la colonne `auth_method` déjà enregistrée (compatible SQLite et PostgreSQL).
+
 ## [0.7.1] - 2026-12-17
 
 ### Ajouté
