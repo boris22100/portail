@@ -484,9 +484,22 @@ const BASE_STYLE: &str = r#"
   .badge-err{color:var(--err-text)}
   .chart{display:flex;align-items:flex-end;gap:.5rem;height:170px;margin-top:1rem}
   .chart .bar{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:0}
-  .chart .fill{width:72%;max-width:3rem;background:var(--accent);border-radius:4px 4px 0 0;min-height:2px}
+  .chart .fill{width:72%;max-width:3rem;display:flex;flex-direction:column;justify-content:flex-end;border-radius:4px 4px 0 0;overflow:hidden;min-height:2px}
+  .chart .seg{display:block;width:100%}
+  .seg-v{background:var(--accent)}
+  .seg-p{background:var(--ok)}
+  .seg-a{background:var(--muted)}
   .chart .val{font-size:.8rem;font-weight:600;margin-bottom:.25rem}
   .chart .day{font-size:.75rem;color:var(--muted);margin-top:.4rem;white-space:nowrap}
+  .legend{display:flex;flex-wrap:wrap;gap:.4rem 1.1rem;list-style:none;padding:0;margin:.6rem 0 0;font-size:.85rem;color:var(--muted)}
+  .legend .puce{display:inline-block;width:.8rem;height:.8rem;border-radius:3px;margin-right:.35rem;vertical-align:-1px}
+  .p-v{background:var(--accent)}
+  .p-p{background:var(--ok)}
+  .p-a{background:var(--muted)}
+  .periode-form{display:flex;gap:.6rem;align-items:flex-end;margin-top:.75rem;max-width:24rem}
+  .periode-form label{margin:0}
+  .periode-form select{margin-top:0}
+  .periode-form button{padding:.5rem .9rem}
   .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   label{display:block;font-weight:600;margin-top:.85rem}
   .hint{color:var(--muted);font-size:.85rem;margin:.25rem 0 0}
@@ -826,7 +839,16 @@ fn fmt_fr_ts(ts: i64) -> String {
     )
 }
 
-async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+#[derive(Deserialize)]
+struct DashboardQuery {
+    periode: Option<String>,
+}
+
+async fn dashboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<DashboardQuery>,
+) -> Response {
     let session = match require_auth(&state, &headers).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -945,51 +967,139 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     .await
     .unwrap_or(0);
 
-    let series: Vec<(i64, i64)> = sqlx::query_as(crate::db::q(
-        "SELECT (authorized_at / 86400) AS jour, COUNT(*)
-         FROM sessions WHERE authorized_at >= ?
-         GROUP BY (authorized_at / 86400) ORDER BY (authorized_at / 86400)",
-    ))
-    .bind((today - 6) * 86_400)
-    .fetch_all(&state.pool)
-    .await
-    .unwrap_or_default();
+    let (n_buckets, bucket_sec, first_bucket, bucket_div, hint_periode) = match q.periode.as_deref()
+    {
+        Some("24h") => (
+            24usize,
+            3_600i64,
+            now.div_euclid(3_600) - 23,
+            3_600i64,
+            "Nombre de connexions par heure sur les 24 dernières heures (heures UTC).",
+        ),
+        Some("30j") => (
+            30,
+            86_400,
+            today - 29,
+            86_400,
+            "Nombre de connexions par jour sur les 30 derniers jours (heures UTC).",
+        ),
+        _ => (
+            7,
+            86_400,
+            today - 6,
+            86_400,
+            "Nombre de connexions par jour sur les 7 derniers jours (heures UTC).",
+        ),
+    };
+    let start_ts = first_bucket * bucket_sec;
+
+    let series: Vec<(i64, String, i64)> = if bucket_div == 3_600 {
+        sqlx::query_as(crate::db::q(
+            "SELECT (authorized_at / 3600) AS creneau, auth_method, COUNT(*)
+             FROM sessions WHERE authorized_at >= ?
+             GROUP BY (authorized_at / 3600), auth_method
+             ORDER BY (authorized_at / 3600), auth_method",
+        ))
+        .bind(start_ts)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        sqlx::query_as(crate::db::q(
+            "SELECT (authorized_at / 86400) AS creneau, auth_method, COUNT(*)
+             FROM sessions WHERE authorized_at >= ?
+             GROUP BY (authorized_at / 86400), auth_method
+             ORDER BY (authorized_at / 86400), auth_method",
+        ))
+        .bind(start_ts)
+        .fetch_all(&state.pool)
+        .await
+        .unwrap_or_default()
+    };
 
     let mut chart_bars = String::new();
     let chart_resume: String;
     {
-        let counts: std::collections::HashMap<i64, i64> = series.into_iter().collect();
-        let journees: Vec<i64> = ((today - 6)..=today).collect();
-        let max = journees
+        let mut counts: std::collections::BTreeMap<i64, [i64; 3]> =
+            std::collections::BTreeMap::new();
+        for (creneau, methode, n) in series {
+            let idx = match methode.as_str() {
+                "voucher" => 0,
+                "password" => 1,
+                _ => 2,
+            };
+            counts.entry(creneau).or_insert([0; 3])[idx] += n;
+        }
+        let creneaux: Vec<i64> = (first_bucket..first_bucket + n_buckets as i64).collect();
+        let max = creneaux
             .iter()
-            .filter_map(|d| counts.get(d))
-            .copied()
+            .filter_map(|b| counts.get(b))
+            .map(|c| c[0] + c[1] + c[2])
             .max()
             .unwrap_or(0);
-        let labels: Vec<String> = journees
+        let labels: Vec<String> = creneaux
             .iter()
-            .map(|d| {
-                let (_, mois, jour) = crate::db::civil_from_days(*d);
-                format!("{jour:02}/{mois:02}")
+            .map(|b| {
+                if bucket_div == 3_600 {
+                    format!("{}h", b.rem_euclid(24))
+                } else {
+                    let (_, mois, jour) = crate::db::civil_from_days(*b);
+                    format!("{jour:02}/{mois:02}")
+                }
             })
             .collect();
-        chart_resume = journees
+        chart_resume = creneaux
             .iter()
             .zip(&labels)
-            .map(|(d, l)| format!("{l} : {}", counts.get(d).copied().unwrap_or(0)))
+            .map(|(b, l)| {
+                let total = counts.get(b).map_or(0, |c| c[0] + c[1] + c[2]);
+                format!("{l} : {total}")
+            })
             .collect::<Vec<_>>()
             .join(", ");
-        for (d, label) in journees.iter().zip(&labels) {
-            let n = counts.get(d).copied().unwrap_or(0);
-            let pct = if max > 0 && n > 0 {
-                (n * 100 / max).max(2)
+        for (b, label) in creneaux.iter().zip(&labels) {
+            let (v, p, a) = counts.get(b).map_or((0, 0, 0), |c| (c[0], c[1], c[2]));
+            let total = v + p + a;
+            let pct = if max > 0 && total > 0 {
+                (total * 100 / max).max(2)
             } else {
                 0
             };
+            let (hv, hp, ha) = if total > 0 {
+                (v * 100 / total, p * 100 / total, a * 100 / total)
+            } else {
+                (0, 0, 0)
+            };
             chart_bars.push_str(&format!(
-                r#"<div class="bar"><span class="val">{n}</span><div class="fill" style="height:{pct}%" aria-hidden="true"></div><span class="day">{label}</span></div>"#,
+                r#"<div class="bar"><span class="val">{total}</span><div class="fill" style="height:{pct}%" aria-hidden="true"><span class="seg seg-v" style="height:{hv}%"></span><span class="seg seg-p" style="height:{hp}%"></span><span class="seg seg-a" style="height:{ha}%"></span></div><span class="day">{label}</span></div>"#,
             ));
         }
+    }
+
+    let method_rows: Vec<(String, i64)> = sqlx::query_as(crate::db::q(
+        "SELECT auth_method, COUNT(*) AS connexions
+         FROM sessions WHERE authorized_at >= ?
+         GROUP BY auth_method ORDER BY COUNT(*) DESC",
+    ))
+    .bind(start_ts)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    let mut method_html = String::new();
+    for (methode, n) in &method_rows {
+        let libelle = match methode.as_str() {
+            "voucher" => "Bon (voucher)",
+            "password" => "Mot de passe",
+            other => other,
+        };
+        method_html.push_str(&format!(
+            r#"<tr><td>{libelle}</td><td>{n}</td></tr>"#,
+            libelle = escape_html(libelle),
+        ));
+    }
+    if method_html.is_empty() {
+        method_html = "<tr><td colspan=\"2\">Aucune connexion sur la période.</td></tr>".into();
     }
 
     let top_rows: Vec<(String, i64, i64)> = sqlx::query_as(crate::db::q(
@@ -1093,11 +1203,31 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 
     <section aria-labelledby="act-titre">
       <h2 id="act-titre">Activité des connexions</h2>
-      <p class="hint">Nombre de connexions par jour (heures UTC), 7 derniers jours.</p>
-      <p class="sr-only">Détail des connexions par jour : {chart_resume}.</p>
+      <form method="get" action="/" class="periode-form">
+        <label for="f_periode">Période</label>
+        <select id="f_periode" name="periode">
+          <option value="24h" {sel_p24}>24 heures</option>
+          <option value="7j" {sel_p7}>7 jours</option>
+          <option value="30j" {sel_p30}>30 jours</option>
+        </select>
+        <button type="submit">Appliquer</button>
+      </form>
+      <p class="hint">{hint_periode}</p>
+      <p class="sr-only">Détail des connexions par créneau : {chart_resume}.</p>
+      <ul class="legend">
+        <li><span class="puce p-v" aria-hidden="true"></span>Bon (voucher)</li>
+        <li><span class="puce p-p" aria-hidden="true"></span>Mot de passe</li>
+        <li><span class="puce p-a" aria-hidden="true"></span>Autre</li>
+      </ul>
       <div class="chart">
         {chart_bars}
       </div>
+      <h3>Répartition par méthode d'authentification</h3>
+      <table>
+        <caption>Connexions par méthode d'authentification sur la période</caption>
+        <thead><tr><th scope="col">Méthode</th><th scope="col">Connexions</th></tr></thead>
+        <tbody>{method_rows}</tbody>
+      </table>
     </section>
 
     <section aria-labelledby="top-titre">
@@ -1202,6 +1332,24 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         vouchers_actifs = vouchers_actifs,
         connexions_24h = connexions_24h,
         chart_bars = chart_bars,
+        chart_resume = chart_resume,
+        method_rows = method_html,
+        hint_periode = hint_periode,
+        sel_p24 = if q.periode.as_deref() == Some("24h") {
+            "selected"
+        } else {
+            ""
+        },
+        sel_p7 = if q.periode.as_deref() == Some("7j") || q.periode.is_none() {
+            "selected"
+        } else {
+            ""
+        },
+        sel_p30 = if q.periode.as_deref() == Some("30j") {
+            "selected"
+        } else {
+            ""
+        },
         top_rows = top_html,
         chk_landing = if landing_enabled { "checked" } else { "" },
         landing_url = landing_url,
@@ -1211,7 +1359,6 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
         info_intro = info_intro,
         info_links = info_links,
         info_images = info_images,
-        chart_resume = chart_resume,
     );
     Html(html).into_response()
 }
