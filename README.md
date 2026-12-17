@@ -16,6 +16,7 @@ Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les c
 - **Authentification** : mot de passe partagé (Argon2id) ou bons d'accès (vouchers).
 - **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte, **serveur RADIUS intégré** pour les constructeurs qui valident l'accès côté NAS (Aruba, Catalyst 9800, Huawei).
 - **Accueil personnalisé** : après connexion, écran de choix (Internet / site de l'établissement / infos & activités) et page d'informations configurable — sans upload, images et médias par URL.
+- **Newsletter consentie** (opt-in) : e-mail facultatif recueilli sur le portail avec case de consentement explicite, chiffré AES-256-GCM, export CSV et purge automatique (durée réglable).
 - **Administration** multi-comptes (`admin` / `observateur`), 2FA TOTP, journal d'audit, outils RGPD.
 - **SQLite** (défaut) ou **PostgreSQL** pour le multi-réplicas.
 - **RGPD** : zéro dépendance externe, minimisation des données, purge automatique.

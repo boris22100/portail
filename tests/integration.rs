@@ -1135,3 +1135,190 @@ async fn dashboard_filtre_periode_et_ventilation_methode() {
     let invalide = fetch(&app, &cookie, "?periode=bogus").await;
     assert_eq!(invalide.matches("class=\"bar\"").count(), 7);
 }
+
+#[tokio::test]
+async fn newsletter_consentement_export_et_suppression() {
+    let app = setup().await;
+    let cookie = login(&app, "admin", "mot-de-passe-de-test-solide").await;
+    let csrf = dashboard_csrf(&app, &cookie).await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/newsletter/reglages",
+            Some(&cookie),
+            &format!(
+                "_csrf={csrf}&newsletter_enabled=true&newsletter_label=Recevez nos actualites&newsletter_retention_days=365"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    async fn creer_voucher(app: &TestApp, cookie: &str, csrf: &str) -> String {
+        let resp = app
+            .admin
+            .clone()
+            .oneshot(post_form(
+                "/vouchers",
+                Some(cookie),
+                &format!("_csrf={csrf}&duration_minutes=60&max_devices=1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let page = body_text(resp.into_body()).await;
+        page.split("<strong>")
+            .nth(1)
+            .unwrap()
+            .split('<')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    let code = creer_voucher(&app, &cookie, &csrf).await;
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            &format!(
+                "client_mac=aa:bb:cc:dd:ee:01&code={code}&consent=on&newsletter_email=Camille@Example.fr&newsletter_consent=on"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let code = creer_voucher(&app, &cookie, &csrf).await;
+    app.portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            &format!("client_mac=aa:bb:cc:dd:ee:02&code={code}&consent=on&newsletter_email=sans-consentement@example.fr"),
+        ))
+        .await
+        .unwrap();
+
+    let code = creer_voucher(&app, &cookie, &csrf).await;
+    app.portal
+        .clone()
+        .oneshot(post_form(
+            "/guest/s/default/authorize",
+            None,
+            &format!(
+                "client_mac=aa:bb:cc:dd:ee:03&code={code}&consent=on&newsletter_email=pas-un-email&newsletter_consent=on"
+            ),
+        ))
+        .await
+        .unwrap();
+
+    let (count, encrypted): (i64, String) =
+        sqlx::query_as("SELECT COUNT(*), MIN(email_encrypted) FROM newsletter")
+            .fetch_one(&app.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 1);
+    let dechiffre =
+        captive_portal::crypto::decrypt_secret(&encrypted, &app.state.config.master_key).unwrap();
+    assert_eq!(dechiffre, "camille@example.fr");
+    assert_ne!(encrypted, dechiffre, "l'e-mail doit être chiffré au repos");
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/newsletter", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("Newsletter consentie"));
+    assert!(page.contains("camille@example.fr"));
+    assert!(page.contains("value=\"365\""));
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/newsletter/export.csv", Some(&cookie)))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    let csv = body_text(resp.into_body()).await;
+    assert!(csv.starts_with("email,date_consentement,site\n"));
+    assert!(csv.contains("camille@example.fr"));
+
+    let audit: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'newsletter_export'")
+            .fetch_one(&app.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(audit, 1);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/newsletter/delete",
+            Some(&cookie),
+            &format!("_csrf={csrf}&id=1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM newsletter")
+        .fetch_one(&app.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn newsletter_champ_portail_selon_reglage() {
+    let app = setup().await;
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(get("/guest/s/default", None))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    assert!(!page.contains("newsletter_consent"));
+
+    sqlx::query(
+        "INSERT INTO settings (key, value, is_encrypted) VALUES ('newsletter_enabled', 'true', 0)",
+    )
+    .execute(&app.state.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO settings (key, value, is_encrypted) VALUES ('newsletter_label', 'Je veux les actualites', 0)")
+        .execute(&app.state.pool)
+        .await
+        .unwrap();
+
+    let resp = app
+        .portal
+        .clone()
+        .oneshot(get("/guest/s/default", None))
+        .await
+        .unwrap();
+    let page = body_text(resp.into_body()).await;
+    assert!(page.contains("newsletter_consent"));
+    assert!(page.contains("Je veux les actualites"));
+    let consent_required = page
+        .split("newsletter_consent")
+        .nth(1)
+        .unwrap_or_default()
+        .contains("required");
+    assert!(!consent_required, "la newsletter doit être facultative");
+}

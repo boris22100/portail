@@ -3,6 +3,14 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.7.3] - 2026-12-17
+
+### Ajouté
+- **Newsletter consentie** (opt-in) : sur le portail invité, un champ **e-mail facultatif** et une **case de consentement** (libellé configurable) apparaissent si la fonction est activée — sans case cochée, rien n'est enregistré, et un e-mail seul n'est jamais stocké.
+- **Chiffrement au repos** : les e-mails sont chiffrés **AES-256-GCM** avec la clé maître. **Minimisation RGPD** : aucun lien avec la MAC ou la session (table dédiée : e-mail chiffré, date de consentement, version, site) ; un nouvel enregistrement du même e-mail met simplement à jour la date de consentement (pas de doublon).
+- **Page admin « Newsletter »** (administrateurs uniquement) : activation, libellé, **durée de conservation réglable** (1 à 3650 jours, **365 par défaut**), liste paginée des inscrits, **export CSV** (`email,date_consentement,site`, dates ISO 8601 UTC, protection anti-injection de formules) et **suppression individuelle** (droit à l'effacement). L'export et les suppressions sont journalisés dans l'audit **sans e-mail en clair**.
+- **Purge automatique** : les consentements expirent au terme de la durée de conservation (tâche RGPD existante, toutes les 5 minutes).
+
 ## [0.7.2] - 2026-12-17
 
 ### Ajouté

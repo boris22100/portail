@@ -248,6 +248,32 @@ pub fn spawn_gdpr_purge_task(pool: DbPool, retention_extra_sec: i64, audit_reten
                 Err(e) => error!(error = %e, "Échec de la purge du journal d'audit"),
                 _ => {}
             }
+            let newsletter_days: i64 = sqlx::query_scalar(crate::db::q(
+                "SELECT value FROM settings WHERE key = 'newsletter_retention_days'",
+            ))
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v: String| v.parse().ok())
+            .unwrap_or(365)
+            .clamp(1, 3650);
+            match sqlx::query(crate::db::q(
+                "DELETE FROM newsletter WHERE consented_at < ?",
+            ))
+            .bind(now_ts() - newsletter_days * 86_400)
+            .execute(&pool)
+            .await
+            {
+                Ok(res) if res.rows_affected() > 0 => {
+                    info!(
+                        purged = res.rows_affected(),
+                        "Purge des consentements newsletter expirés effectuée"
+                    );
+                }
+                Err(e) => error!(error = %e, "Échec de la purge newsletter"),
+                _ => {}
+            }
             match sqlx::query(crate::db::q(
                 "DELETE FROM admin_sessions WHERE last_seen < ?",
             ))
