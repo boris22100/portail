@@ -748,3 +748,78 @@ async fn mist_login_post_sans_code_rend_la_page() {
     assert!(page.contains("name=\"client_mac\""));
     assert!(page.contains("https://exemple.fr/apres"));
 }
+
+#[tokio::test]
+async fn enregistrement_personnalisation_sans_champs_landing_reussit() {
+    let app = setup().await;
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/login", None))
+        .await
+        .unwrap();
+    let login_csrf_cookie = cookie_value(resp.headers(), "login_csrf").unwrap();
+    let page = body_text(resp.into_body()).await;
+    let csrf = page
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/login",
+            Some(&login_csrf_cookie),
+            &format!("username=admin&password=mot-de-passe-de-test-solide&_csrf={csrf}"),
+        ))
+        .await
+        .unwrap();
+    let session_cookie = cookie_value(resp.headers(), "admin_session").unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(get("/", Some(&session_cookie)))
+        .await
+        .unwrap();
+    let dashboard = body_text(resp.into_body()).await;
+    let session_csrf = dashboard
+        .split("name=\"_csrf\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/settings",
+            Some(&session_cookie),
+            &format!(
+                "_csrf={session_csrf}&portal_title=Acc%C3%A8s+Wi-Fi+Invit%C3%A9&portal_subtitle=Authentifiez-vous&portal_theme=dark&primary_color=%231d4ed8&rgpd_notice=Notice+RGPD&default_duration_min=120"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    let resp = app
+        .admin
+        .clone()
+        .oneshot(post_form(
+            "/settings/landing",
+            Some(&session_cookie),
+            &format!(
+                "_csrf={session_csrf}&landing_enabled=true&landing_site_url=https://exemple.fr&landing_site_label=Site+de+l%27%C3%A9tablissement&info_title=Infos&info_intro=Bienvenue&info_links=&info_images="
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+}

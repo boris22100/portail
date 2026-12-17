@@ -138,6 +138,11 @@ pub struct SettingsForm {
     pub rgpd_notice: String,
     pub default_duration_min: u32,
     pub guest_password: Option<String>,
+    pub _csrf: String,
+}
+
+#[derive(Deserialize)]
+pub struct LandingSettingsForm {
     pub landing_enabled: Option<String>,
     pub landing_site_url: String,
     pub landing_site_label: String,
@@ -277,6 +282,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/login", get(login_page).post(login_submit))
         .route("/logout", post(logout))
         .route("/settings", post(save_settings))
+        .route("/settings/landing", post(save_landing_settings))
         .route("/vouchers", get(vouchers_page))
         .route("/vouchers", post(create_voucher))
         .route("/vouchers/delete", get(confirm_delete_voucher).post(delete_voucher))
@@ -449,8 +455,10 @@ const BASE_STYLE: &str = r#"
   :root{--bg:#090d16;--card:#111827;--text:#f8fafc;--muted:#cbd5e1;--border:#1f2937;--input:#090d16;--accent:#047857;--err-bg:#450a0a;--err-text:#fecaca}
   @media (prefers-color-scheme: light){:root{--bg:#f3f4f6;--card:#ffffff;--text:#111827;--muted:#374151;--border:#e5e7eb;--input:#ffffff;--accent:#1d4ed8;--err-bg:#fee2e2;--err-text:#991b1b}}
   *{box-sizing:border-box}
-  body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:760px;margin:2rem auto;padding:0 1rem}
+  body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--text);max-width:1100px;margin:2rem auto;padding:0 1.25rem}
+  @media (max-width:640px){body{margin:1rem auto;padding:0 .75rem}}
   section{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:1.5rem;margin-bottom:1.5rem}
+  @media (min-width:900px){section{padding:2rem}}
   label{display:block;font-weight:600;margin-top:.85rem}
   input,textarea,select{width:100%;padding:.6rem;margin-top:.3rem;background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:1rem}
   input[type=color]{height:2.75rem;padding:.2rem}
@@ -910,7 +918,7 @@ async fn dashboard(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
 
     <section>
       <h2>Page d'accueil connecté &amp; Infos établissement</h2>
-      <form method="post" action="/settings">
+      <form method="post" action="/settings/landing">
         <input type="hidden" name="_csrf" value="{session_csrf}">
         <fieldset>
           <legend>Écran de choix après connexion</legend>
@@ -1537,46 +1545,13 @@ async fn save_settings(
     if form.portal_title.len() > 200
         || form.portal_subtitle.len() > 300
         || form.rgpd_notice.len() > 2000
-        || form.landing_site_url.len() > 500
-        || form.landing_site_label.chars().count() > 100
-        || form.info_title.chars().count() > 200
-        || form.info_intro.chars().count() > 2000
     {
         return html_error(
             StatusCode::BAD_REQUEST,
             "Requête invalide",
-            "Titre (200), sous-titre (300), mention RGPD (2000), URL du site (500 caractères), libellé (100), titre de la page d'infos (200) et texte de présentation (2000) : longueurs maximales dépassées.",
+            "Titre (200), sous-titre (300) et mention RGPD (2000) : longueurs maximales dépassées.",
         );
     }
-
-    let landing_url = form.landing_site_url.trim();
-    if !landing_url.is_empty() && !crate::portal::validate_http_url(landing_url) {
-        return html_error(
-            StatusCode::BAD_REQUEST,
-            "URL invalide",
-            "L'URL du site de l'établissement doit commencer par http:// ou https://.",
-        );
-    }
-    let info_links = match crate::portal::parse_info_entries(&form.info_links, 10) {
-        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
-        Err(msg) => {
-            return html_error(
-                StatusCode::BAD_REQUEST,
-                "Liens utiles invalides",
-                &escape_html(&msg),
-            );
-        }
-    };
-    let info_images = match crate::portal::parse_info_entries(&form.info_images, 10) {
-        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
-        Err(msg) => {
-            return html_error(
-                StatusCode::BAD_REQUEST,
-                "Images invalides",
-                &escape_html(&msg),
-            );
-        }
-    };
 
     if theme != "portail" {
         match contrast_ratio_vs_white(&form.primary_color) {
@@ -1613,6 +1588,96 @@ async fn save_settings(
             "default_duration_min",
             &form.default_duration_min.to_string(),
         ),
+    ] {
+        if let Err(e) = set_setting(&state.pool, key, value).await {
+            error!(setting = key, error = %e, "Échec de l'enregistrement du réglage");
+        }
+    }
+
+    if let Some(pwd) = form.guest_password.filter(|s| !s.is_empty()) {
+        if pwd.len() < 12 {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Requête invalide",
+                "Le mot de passe invité doit contenir au moins 12 caractères.",
+            );
+        }
+        if let Ok(hashed) = hash_password(&pwd) {
+            if let Err(e) = set_setting(&state.pool, "guest_password_hash", &hashed).await {
+                error!(error = %e, "Échec de l'enregistrement du mot de passe invité");
+            }
+        }
+    }
+    log_event(
+        &state.pool,
+        state.syslog.as_ref(),
+        &session.username,
+        "settings_updated",
+        "",
+    )
+    .await;
+    Redirect::to("/").into_response()
+}
+
+async fn save_landing_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<LandingSettingsForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if !constant_time_eq(&session.csrf, &form._csrf) {
+        return html_error(
+            StatusCode::FORBIDDEN,
+            "Requête refusée",
+            "Jeton CSRF invalide : rechargez la page et réessayez.",
+        );
+    }
+
+    if form.landing_site_url.len() > 500
+        || form.landing_site_label.chars().count() > 100
+        || form.info_title.chars().count() > 200
+        || form.info_intro.chars().count() > 2000
+    {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "Requête invalide",
+            "URL du site (500 caractères), libellé (100), titre de la page d'infos (200) et texte de présentation (2000) : longueurs maximales dépassées.",
+        );
+    }
+
+    let landing_url = form.landing_site_url.trim();
+    if !landing_url.is_empty() && !crate::portal::validate_http_url(landing_url) {
+        return html_error(
+            StatusCode::BAD_REQUEST,
+            "URL invalide",
+            "L'URL du site de l'établissement doit commencer par http:// ou https://.",
+        );
+    }
+    let info_links = match crate::portal::parse_info_entries(&form.info_links, 10) {
+        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
+        Err(msg) => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Liens utiles invalides",
+                &escape_html(&msg),
+            );
+        }
+    };
+    let info_images = match crate::portal::parse_info_entries(&form.info_images, 10) {
+        Ok(entries) => serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into()),
+        Err(msg) => {
+            return html_error(
+                StatusCode::BAD_REQUEST,
+                "Images invalides",
+                &escape_html(&msg),
+            );
+        }
+    };
+
+    for (key, value) in [
         (
             "landing_enabled",
             if form.landing_enabled.as_deref() == Some("true") {
@@ -1641,20 +1706,6 @@ async fn save_settings(
         }
     }
 
-    if let Some(pwd) = form.guest_password.filter(|s| !s.is_empty()) {
-        if pwd.len() < 12 {
-            return html_error(
-                StatusCode::BAD_REQUEST,
-                "Requête invalide",
-                "Le mot de passe invité doit contenir au moins 12 caractères.",
-            );
-        }
-        if let Ok(hashed) = hash_password(&pwd) {
-            if let Err(e) = set_setting(&state.pool, "guest_password_hash", &hashed).await {
-                error!(error = %e, "Échec de l'enregistrement du mot de passe invité");
-            }
-        }
-    }
     log_event(
         &state.pool,
         state.syslog.as_ref(),
