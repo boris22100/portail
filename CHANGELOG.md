@@ -3,6 +3,18 @@
 Toutes les modifications notables de ce projet sont documentées dans ce fichier.
 Le format est basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), et ce projet suit le [Versioning Sémantique](https://semver.org/lang/fr/).
 
+## [0.7.4] - 2026-12-18
+
+### Ajouté
+- **TLS natif sur les serveurs portail et admin** : nouvelles variables `PORTAL_TLS_CERT`/`PORTAL_TLS_KEY` et `ADMIN_TLS_CERT`/`ADMIN_TLS_KEY` (fichiers PEM, certificat + clé). Utile derrière un reverse proxy exigeant un amont HTTPS (Pangolin avec « Activer TLS », Traefik, Caddy, Nginx…) : le proxy parle alors en `https://` vers le conteneur, avec un certificat auto-signé dont le SNI correspond au domaine public (accepté par le défaut `insecureSkipVerify` de Pangolin) ou un certificat réel si disponible.
+- **Healthcheck compatible TLS** : quand l'admin est servi en TLS, la vérification `/healthz` interne (image `FROM scratch`, code synchrone) passe en TLS avec un client interne n'appliquant aucune validation de certificat (auto-connexion loopback uniquement).
+- **Écoute tolérante** : un handshake TLS échoué (sonde, scan de port, client non TLS) est journalisé puis ignoré au lieu d'arrêter le serveur.
+- **Fail-fast** : un certificat sans sa clé (ou l'inverse) est rejeté au démarrage (`PORTAL_TLS_CERT` et `PORTAL_TLS_KEY` doivent être définis ensemble, idem pour `ADMIN_*`).
+
+### Notes
+- Sans ces variables, le comportement est inchangé (HTTP en clair) : aucune migration requise.
+- L'adresse IP cliente reste correcte en TLS : `ConnectInfo` est alimenté par l'adresse réelle du pair (rate limiting, audit et journalisation inchangés).
+
 ## [0.7.3] - 2026-12-17
 
 ### Ajouté

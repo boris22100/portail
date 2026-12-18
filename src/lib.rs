@@ -10,6 +10,7 @@ pub mod notify;
 pub mod portal;
 pub mod radius;
 pub mod ratelimit;
+pub mod tls;
 
 use std::sync::Arc;
 

@@ -15,6 +15,7 @@ Serveur de **portail captif externe** ultra-léger écrit en **Rust** pour les c
 - **Administration** : interface sombre/clair (réglable, thème automatique par défaut), navigation type tableau de bord, accessibilité WCAG 2.1 AA.
 - **Authentification** : mot de passe partagé (Argon2id) ou bons d'accès (vouchers).
 - **Résilience** : file d'attente et rejeu automatique si le contrôleur est injoignable, webhooks d'alerte, **serveur RADIUS intégré** pour les constructeurs qui valident l'accès côté NAS (Aruba, Catalyst 9800, Huawei).
+- **TLS natif** : le portail et l'admin peuvent être servis directement en HTTPS (certificat + clé PEM), pour les reverse proxy exigeant un amont chiffré (Pangolin « Activer TLS », Traefik, Caddy…).
 - **Accueil personnalisé** : après connexion, écran de choix (Internet / site de l'établissement / infos & activités) et page d'informations configurable — sans upload, images et médias par URL.
 - **Newsletter consentie** (opt-in) : e-mail facultatif recueilli sur le portail avec case de consentement explicite, chiffré AES-256-GCM, export CSV et purge automatique (durée réglable).
 - **Administration** multi-comptes (`admin` / `observateur`), 2FA TOTP, journal d'audit, outils RGPD.
