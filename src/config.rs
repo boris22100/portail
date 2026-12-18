@@ -44,6 +44,12 @@ pub struct AppConfig {
     pub radius_listen: String,
     pub huawei_ac_endpoint: Option<String>,
     pub huawei_secret: Option<String>,
+    /// TLS natif : chemins des fichiers PEM (certificat + clé). Les paires
+    /// doivent être définies ensemble, sinon fail-fast au démarrage.
+    pub portal_tls_cert: Option<String>,
+    pub portal_tls_key: Option<String>,
+    pub admin_tls_cert: Option<String>,
+    pub admin_tls_key: Option<String>,
 }
 
 impl AppConfig {
@@ -84,6 +90,21 @@ impl AppConfig {
         }
         if WEAK_DEFAULTS.contains(&admin_password.as_str()) {
             anyhow::bail!("ADMIN_PASSWORD correspond à un mot de passe par défaut connu : choisissez-en un autre");
+        }
+
+        let portal_tls_cert = env::var("PORTAL_TLS_CERT").ok().filter(|s| !s.is_empty());
+        let portal_tls_key = env::var("PORTAL_TLS_KEY").ok().filter(|s| !s.is_empty());
+        let admin_tls_cert = env::var("ADMIN_TLS_CERT").ok().filter(|s| !s.is_empty());
+        let admin_tls_key = env::var("ADMIN_TLS_KEY").ok().filter(|s| !s.is_empty());
+        if portal_tls_cert.is_some() != portal_tls_key.is_some() {
+            anyhow::bail!(
+                "PORTAL_TLS_CERT et PORTAL_TLS_KEY doivent être définis ensemble (TLS natif du portail)"
+            );
+        }
+        if admin_tls_cert.is_some() != admin_tls_key.is_some() {
+            anyhow::bail!(
+                "ADMIN_TLS_CERT et ADMIN_TLS_KEY doivent être définis ensemble (TLS natif de l'admin)"
+            );
         }
 
         Ok(Self {
@@ -134,6 +155,10 @@ impl AppConfig {
             syslog_host: env::var("SYSLOG_HOST").ok().filter(|s| !s.is_empty()),
             webhook_url: env::var("WEBHOOK_URL").ok().filter(|s| !s.is_empty()),
             webhook_token: env::var("WEBHOOK_TOKEN").ok().filter(|s| !s.is_empty()),
+            portal_tls_cert,
+            portal_tls_key,
+            admin_tls_cert,
+            admin_tls_key,
             trust_proxy_headers: env::var("TRUST_PROXY_HEADERS")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),

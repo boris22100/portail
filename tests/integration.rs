@@ -54,6 +54,10 @@ fn test_config(master_key: [u8; 32]) -> AppConfig {
         syslog_host: None,
         webhook_url: None,
         webhook_token: None,
+        portal_tls_cert: None,
+        portal_tls_key: None,
+        admin_tls_cert: None,
+        admin_tls_key: None,
     }
 }
 
@@ -1321,4 +1325,78 @@ async fn newsletter_champ_portail_selon_reglage() {
         .unwrap_or_default()
         .contains("required");
     assert!(!consent_required, "la newsletter doit être facultative");
+}
+
+#[tokio::test]
+async fn tls_natif_sert_une_page_en_https_avec_certificat_genere() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let dir = std::env::temp_dir().join(format!("portail-tls-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let server_cfg = std::sync::Arc::new(
+        captive_portal::tls::server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
+            .unwrap(),
+    );
+    let listener = captive_portal::tls::TlsListener::bind("127.0.0.1:0", server_cfg)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+    let server = tokio::spawn(async move {
+        use axum::serve::ListenerExt;
+        axum::serve(listener.tap_io(|_| {}), app).await
+    });
+
+    let client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let resp = client
+        .get(format!("https://{addr}/ping"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "pong");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tls_server_config_rejette_un_fichier_manquant() {
+    let err = captive_portal::tls::server_config("/nexistepas/cert.pem", "/nexistepas/key.pem");
+    assert!(err.is_err());
+}
+
+#[test]
+fn config_tls_exige_certificat_et_cle_ensemble() {
+    let dir = std::env::temp_dir().join(format!("portail-tls-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key_file = dir.join("master.key");
+    std::fs::write(
+        &key_file,
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    .unwrap();
+    std::env::set_var("MASTER_KEY_FILE", key_file.to_str().unwrap());
+    std::env::set_var("ADMIN_PASSWORD", "MotDePasseSolide-Test-2026!");
+    std::env::set_var("PORTAL_TLS_CERT", "/tmp/cert-seul.pem");
+    std::env::remove_var("PORTAL_TLS_KEY");
+    let err = match captive_portal::config::AppConfig::from_env() {
+        Err(e) => e,
+        Ok(_) => panic!("certificat sans clé doit être rejeté"),
+    };
+    assert!(
+        err.to_string().contains("PORTAL_TLS_KEY"),
+        "l'erreur doit viser la paire TLS, pas autre chose : {err}"
+    );
+    std::env::remove_var("PORTAL_TLS_CERT");
+    std::env::remove_var("MASTER_KEY_FILE");
+    std::env::remove_var("ADMIN_PASSWORD");
+    let _ = std::fs::remove_dir_all(&dir);
 }

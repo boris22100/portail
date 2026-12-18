@@ -1,5 +1,6 @@
 use crate::db::DbPool;
-use anyhow::Result;
+use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
 use captive_portal::drivers::{
     aruba::ArubaDriver, catalyst::CatalystDriver, huawei::HuaweiDriver, meraki::MerakiDriver,
     mist::MistDriver, omada::OmadaDriver, unifi::UnifiDriver, CaptiveDriver,
@@ -43,6 +44,47 @@ async fn resolve_credential(
     None
 }
 
+/// Vérifie /healthz sur le serveur admin en TLS (certificat auto-signé
+/// accepté : connexion interne de l'image sur elle-même).
+fn healthz_over_tls(addr: &str) -> bool {
+    use std::io::{Read, Write};
+    use tokio_rustls::rustls;
+    (|| -> std::io::Result<bool> {
+        let tcp = TcpStream::connect_timeout(
+            &addr.parse().map_err(std::io::Error::other)?,
+            Duration::from_secs(2),
+        )?;
+        tcp.set_read_timeout(Some(Duration::from_secs(2)))?;
+        tcp.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string())
+            .map_err(std::io::Error::other)?;
+        let conn = {
+            #[allow(deprecated)]
+            let client_cfg = captive_portal::tls::insecure_client_config();
+            rustls::ClientConnection::new(Arc::new(client_cfg), server_name)
+                .map_err(std::io::Error::other)?
+        };
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        tls.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut body = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            match tls.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    body.extend_from_slice(&buf[..n]);
+                    if body.len() > 4096 {
+                        break;
+                    }
+                }
+            }
+        }
+        let status = String::from_utf8_lossy(&body);
+        Ok(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200"))
+    })()
+    .unwrap_or(false)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     // Mode healthcheck natif pour image FROM scratch : le portail doit accepter
@@ -62,14 +104,19 @@ async fn main() -> Result<()> {
         };
         use std::io::{Read, Write};
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        let ok = (|| -> std::io::Result<bool> {
-            stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
-            let mut buf = [0u8; 128];
-            let n = stream.read(&mut buf)?;
-            let status = String::from_utf8_lossy(&buf[..n]);
-            Ok(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200"))
-        })()
-        .unwrap_or(false);
+        let admin_tls = env::var("ADMIN_TLS_CERT").is_ok() && env::var("ADMIN_TLS_KEY").is_ok();
+        let ok = if admin_tls {
+            healthz_over_tls(&admin_addr)
+        } else {
+            (|| -> std::io::Result<bool> {
+                stream.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+                let mut buf = [0u8; 128];
+                let n = stream.read(&mut buf)?;
+                let status = String::from_utf8_lossy(&buf[..n]);
+                Ok(status.starts_with("HTTP/1.0 200") || status.starts_with("HTTP/1.1 200"))
+            })()
+            .unwrap_or(false)
+        };
         process::exit(if ok { 0 } else { 1 });
     }
 
@@ -444,21 +491,75 @@ async fn main() -> Result<()> {
     let portal_app = captive_portal::portal::router(state.clone());
     let admin_app = admin::router(state);
 
-    let portal_listener = TcpListener::bind(&cfg.portal_listen).await?;
-    let admin_listener = TcpListener::bind(&cfg.admin_listen).await?;
+    let portal_tls = match (&cfg.portal_tls_cert, &cfg.portal_tls_key) {
+        (Some(cert), Some(key)) => {
+            let sc = captive_portal::tls::server_config(cert, key)?;
+            info!(cert = %cert, "TLS natif activé sur le portail");
+            Some(Arc::new(sc))
+        }
+        _ => None,
+    };
+    let admin_tls = match (&cfg.admin_tls_cert, &cfg.admin_tls_key) {
+        (Some(cert), Some(key)) => {
+            let sc = captive_portal::tls::server_config(cert, key)?;
+            info!(cert = %cert, "TLS natif activé sur l'admin");
+            Some(Arc::new(sc))
+        }
+        _ => None,
+    };
+
+    let portal_task = match &portal_tls {
+        Some(sc) => {
+            let listener =
+                captive_portal::tls::TlsListener::bind(&cfg.portal_listen, sc.clone()).await?;
+            tokio::spawn(async move {
+                axum::serve(
+                    listener.tap_io(|_| {}),
+                    portal_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            })
+        }
+        None => {
+            let listener = TcpListener::bind(&cfg.portal_listen).await?;
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    portal_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            })
+        }
+    };
+    let admin_task = match &admin_tls {
+        Some(sc) => {
+            let listener =
+                captive_portal::tls::TlsListener::bind(&cfg.admin_listen, sc.clone()).await?;
+            tokio::spawn(async move {
+                axum::serve(
+                    listener.tap_io(|_| {}),
+                    admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            })
+        }
+        None => {
+            let listener = TcpListener::bind(&cfg.admin_listen).await?;
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    admin_app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            })
+        }
+    };
 
     info!(portal = %cfg.portal_listen, admin = %cfg.admin_listen, "Serveurs démarrés");
 
-    tokio::try_join!(
-        axum::serve(
-            portal_listener,
-            portal_app.into_make_service_with_connect_info::<SocketAddr>(),
-        ),
-        axum::serve(
-            admin_listener,
-            admin_app.into_make_service_with_connect_info::<SocketAddr>(),
-        ),
-    )?;
+    let (portal_res, admin_res) = tokio::join!(portal_task, admin_task);
+    portal_res.context("Tâche portail interrompue")??;
+    admin_res.context("Tâche admin interrompue")??;
 
     Ok(())
 }
